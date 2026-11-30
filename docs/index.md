@@ -13,7 +13,8 @@ This directory contains deeper reference docs for engineering and agent workflow
 - `docs/lcc-deferred-partial-withdraw.md`: decision record for deferring user-directed partial withdrawals.
 - `docs/deferred-f04-dead-tranche.md`: commit-pinned decision record for deferred F-04 part 2, dead-tranche recapitalization (NOT implemented; the shelved design and its validation findings).
 - `docs/tech-stack.md`: Toolchain, Foundry profiles, and environment requirements.
-- `docs/deployment.md`: CI workflow behavior and execution model.
+- `docs/deployment.md`: CI workflow behavior and execution model, plus the mainnet authority register.
+- `deployments/mainnet.json`: deployed Ethereum mainnet addresses (core, governance, LCC family).
 - `docs/operations-runbook.md`: Incident and operator procedures, including USD3 pending-loss admission and borrow windows, LCC auction outages, bounces, registry migration, policy re-enablement, and factory ownership rotation.
 - `docs/doc-gardening.md`: Ongoing documentation maintenance checklist and guardrails.
 
