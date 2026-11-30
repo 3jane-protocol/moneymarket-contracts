@@ -26,6 +26,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Build Forge deployment scripts
         run: yarn -s build:forge:script
@@ -41,6 +43,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Run Forge non-invariant tests (fast)
         run: yarn -s test:forge:noninvariant -vvv
@@ -60,6 +64,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Run Forge non-invariant tests (deep)
         run: yarn -s test:forge:noninvariant -vvv
@@ -79,6 +85,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log IRM Seed
         run: 'echo "IRM seed: 0x${{ github.event.pull_request.base.sha || github.sha }}"'
@@ -100,6 +108,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log LCC via-IR Seed
         run: 'echo "LCC via-IR seed: 0x${{ github.event.pull_request.base.sha || github.sha }}"'
@@ -120,6 +130,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Invariant Seed
         run: 'echo "Core invariant seed: 0x${{ github.event.pull_request.base.sha || github.sha }}"'
@@ -146,6 +158,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Invariant Seed
         run: 'echo "Core invariant seed: 0x${{ github.sha }}"'
@@ -172,6 +186,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Invariant Seed
         run: 'echo "USD3 invariant seed: 0x${{ github.event.pull_request.base.sha || github.sha }}"'
@@ -198,6 +214,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Invariant Seed
         run: 'echo "USD3 invariant seed: 0x${{ github.sha }}"'
@@ -224,6 +242,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Invariant Seed
         run: 'echo "LCC invariant seed: 0x${{ github.event.pull_request.base.sha || github.sha }}"'
@@ -250,6 +270,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Invariant Seed
         run: 'echo "LCC invariant seed: 0x${{ github.sha }}"'
@@ -279,6 +301,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Fork Seed
         run: 'echo "Fork seed: 0x${{ github.event.pull_request.base.sha || github.sha }}"'
@@ -311,6 +335,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
 
       - name: Log Fork Seed
         run: 'echo "LCC fork seed: 0x${{ github.event.pull_request.base.sha || github.sha }}"'

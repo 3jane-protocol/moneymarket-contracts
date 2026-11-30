@@ -6,9 +6,15 @@ This repository is a contracts codebase. "Deployment" here primarily means CI ex
 
 ## Mainnet Authority Register
 
-The live-controller rows below were read at mainnet block `25741635`; the LCC rows record the shipped deployment
-topology because no facility vault exists yet. They are a monitoring baseline, not immutable properties. Re-read live
-roles before every deployment, upgrade, or role-sensitive incident action, and verify each LCC address after deployment.
+The core live-controller rows below were read at mainnet block `25741635`; the LCC rows were read at block `26529926`,
+after the LCC family went live. They are a monitoring baseline, not immutable properties. Re-read live roles before
+every deployment, upgrade, or role-sensitive incident action, and verify each LCC address after deployment.
+
+Deployed mainnet addresses (core contracts, governance, and the LCC family) are recorded in
+`deployments/mainnet.json`. It lists the addresses callers use (proxies, not implementations), so a proxy upgrade
+leaves it unchanged; update it in the same change as any new deployment, replacement of a non-proxy contract, or vault
+creation. ProxyAdmins are not listed: each OpenZeppelin 5 transparent proxy fixes its own ProxyAdmin at construction,
+so read it from the proxy's EIP-1967 admin slot (`cast admin <proxy>`) and verify that admin's `owner()`.
 
 | Surface | Controller / required owner | Delay / role |
 |---|---|---|
@@ -16,7 +22,10 @@ roles before every deployment, upgrade, or role-sensitive incident action, and v
 | LCC `UpgradeableBeacon` | same 7-day timelock | Fleet implementation upgrades |
 | `ProtocolConfig.owner()` | `0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2` | 24-hour parameters timelock (`getMinDelay() = 86400`) |
 | USD3 and sUSD3 TokenizedStrategy `management()` | same 24-hour parameters timelock | `pendingManagement() == address(0)` on both |
-| LCC factory `owner()` / sole `OWNER_ROLE` | `0x33333333Bd7045F1A601A1E289D7AB21036fB5EF` | 3-of-5 main Safe; creates vaults and controls every family vault |
+| LCC factory `owner()` / sole `OWNER_ROLE` | `0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2` | 24-hour parameters timelock (`pendingOwner() == address(0)`); creates vaults and controls every family vault |
+| LCC factory `GUARDIAN_ROLE` | main 3-of-5 Safe `0x33333333Bd7045F1A601A1E289D7AB21036fB5EF` and Hypernative EOA `0x48c59b01Af01515E69460B6B5b55E557E914941d` | Immediate `pause()`; no unpause |
+| LCC factory `BOUNCER_ROLE` / `LISTER_ROLE` | 24-hour parameters timelock / `0x485828f6373c5FB1aA1DD8A58D6A6E7803fC5b15` | Bounces; per-user commitment caps |
+| LCC factory `DEPOSIT_OPERATOR_ROLE` | `LCCMarginDepositHelper` `0x061654840aE779b902D3a4D615De1Ceda4DA01cE` (current, with referral attribution) and `0x7C3c37dF5508103Ec0E5eE4B3715f2fB58962c66` (pre-referral build, still granted) | Pays deposits for `msg.sender` beneficiaries |
 
 The upgrade and parameter controllers are deliberately different. The 7-day timelock owns each live ProxyAdmin and
 must be monitored for implementation upgrades. The 24-hour timelock owns `ProtocolConfig` and controls parameter
@@ -31,11 +40,12 @@ timelock.
 
 LCC v2 has no per-facility owner. The non-upgradeable factory's sole `OWNER_ROLE` is the family-wide authority for
 `openEpochCall`, `shutdown`, unpause, oracle rotation, mutable risk configuration, vault creation, and subordinate role
-administration. The shipped owner is the main 3-of-5 Safe rather than the 24-hour parameters timelock, avoiding a
-mandatory day-long delay on phase-sensitive actions: `shutdown()` must land strictly before `closedEnd(epoch)` to
-truncate an auction, and `openEpochCall()` must land during `PreCall`. Two-step factory ownership transfer re-keys every
-vault at once, so verify `factory.owner()`, its role census, and any pending owner before each deployment or incident.
-The durable JSON manifest records facility parameters and risk acknowledgements, not an independent vault owner.
+administration. The documented design makes the main 3-of-5 Safe the owner rather than the 24-hour parameters timelock,
+avoiding a mandatory day-long delay on phase-sensitive actions: `shutdown()` must land strictly before
+`closedEnd(epoch)` to truncate an auction, and `openEpochCall()` must land during `PreCall`. Two-step factory ownership
+transfer re-keys every vault at once, so verify `factory.owner()`, its role census, and any pending owner before each
+deployment or incident. The durable JSON manifest records facility parameters and risk acknowledgements, not an
+independent vault owner.
 
 ### Emergency authority
 
