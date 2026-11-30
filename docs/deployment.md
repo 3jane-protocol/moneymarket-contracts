@@ -11,7 +11,8 @@ after the LCC family went live. They are a monitoring baseline, not immutable pr
 every deployment, upgrade, or role-sensitive incident action, and verify each LCC address after deployment.
 
 Deployed mainnet addresses (core contracts, governance, and the LCC family) are recorded in
-`deployments/mainnet/1.json`. Update it in the same change as any deployment, upgrade that replaces a proxy, or vault
+`deployments/mainnet/1.json`. It lists the addresses callers use (proxies, not implementations), so a proxy upgrade
+leaves it unchanged; update it in the same change as any new deployment, replacement of a non-proxy contract, or vault
 creation. ProxyAdmins are not listed: each OpenZeppelin 5 transparent proxy fixes its own ProxyAdmin at construction,
 so read it from the proxy's EIP-1967 admin slot (`cast admin <proxy>`) and verify that admin's `owner()`.
 
