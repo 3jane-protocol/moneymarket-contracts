@@ -10,9 +10,10 @@ The core live-controller rows below were read at mainnet block `25741635`; the L
 after the LCC family went live. They are a monitoring baseline, not immutable properties. Re-read live roles before
 every deployment, upgrade, or role-sensitive incident action, and verify each LCC address after deployment.
 
-Deployed mainnet addresses (core contracts, ProxyAdmins, governance, and the LCC family) are recorded in
-`deployments/mainnet/1.json`. Update it in the same change as any deployment, upgrade that replaces a proxy, or
-vault creation.
+Deployed mainnet addresses (core contracts, governance, and the LCC family) are recorded in
+`deployments/mainnet/1.json`. Update it in the same change as any deployment, upgrade that replaces a proxy, or vault
+creation. ProxyAdmins are not listed: each OpenZeppelin 5 transparent proxy fixes its own ProxyAdmin at construction,
+so read it from the proxy's EIP-1967 admin slot (`cast admin <proxy>`) and verify that admin's `owner()`.
 
 | Surface | Controller / required owner | Delay / role |
 |---|---|---|
@@ -24,7 +25,6 @@ vault creation.
 | LCC factory `GUARDIAN_ROLE` | main 3-of-5 Safe `0x33333333Bd7045F1A601A1E289D7AB21036fB5EF` and Hypernative EOA `0x48c59b01Af01515E69460B6B5b55E557E914941d` | Immediate `pause()`; no unpause |
 | LCC factory `BOUNCER_ROLE` / `LISTER_ROLE` | 24-hour parameters timelock / `0x485828f6373c5FB1aA1DD8A58D6A6E7803fC5b15` | Bounces; per-user commitment caps |
 | LCC factory `DEPOSIT_OPERATOR_ROLE` | `LCCMarginDepositHelper` `0x061654840aE779b902D3a4D615De1Ceda4DA01cE` (current, with referral attribution) and `0x7C3c37dF5508103Ec0E5eE4B3715f2fB58962c66` (pre-referral build, still granted) | Pays deposits for `msg.sender` beneficiaries |
-| NotificationVault (USD3l) ProxyAdmin | `0x6D70e76B09B527b5dE0c8C1DC0E2896230868add`, owned by the 7-day timelock | Implementation upgrades |
 
 The upgrade and parameter controllers are deliberately different. The 7-day timelock owns each live ProxyAdmin and
 must be monitored for implementation upgrades. The 24-hour timelock owns `ProtocolConfig` and controls parameter
