@@ -1,6 +1,5 @@
 {
   "chainId": 1,
-  "verifiedAtBlock": 26529926,
   "contracts": {
     "USD3": "0x056B269Eb1f75477a8666ae8C7fE01b64dD55eCc",
     "sUSD3": "0xf689555121e529Ff0463e191F9Bd9d1E496164a7",
@@ -16,7 +15,22 @@
     "USD3": "0x41C838664a9C64905537fF410333B9f5964cC596",
     "sUSD3": "0xecda55c32966B00592Ed3922E386063e1Bc752c2",
     "MorphoCredit": "0x0b0dA0C2D0e21C43C399c09f830e46E3341fe1D4",
-    "ProtocolConfig": "0x2C4A7eb2e31BaaF4A98a38dC590321FdB9eFDbA8"
+    "ProtocolConfig": "0x2C4A7eb2e31BaaF4A98a38dC590321FdB9eFDbA8",
+    "NotificationVault": "0x6D70e76B09B527b5dE0c8C1DC0E2896230868add"
+  },
+  "lcc": {
+    "NotificationVault": "0xDF697c55f0D696CA9E3E624cD52d8186C6745904",
+    "LCCVaultFactory": "0x95431c2Fbfe3E0f17a61EF1d7601Eb34aE6cd6ba",
+    "LCCVaultBeacon": "0xa767a51810644dDc34588cB8392EFd2591350302",
+    "LCCMarginDepositHelper": "0x061654840aE779b902D3a4D615De1Ceda4DA01cE",
+    "vaults": {
+      "waEthUSDC": "0x8350ba7c69aeADD74b891EFc53F52a0f592aD796",
+      "waEthUSDT": "0xF4ae98CD6ef156aD87C1f004BBF0cdaB6442042f"
+    },
+    "marginOracles": {
+      "waEthUSDC": "0xb6F6BAF2532859e8482A89FF75563426417f70fa",
+      "waEthUSDT": "0x6e93B9C9a09aD1Fc1Dd5316b525BFFE1ec3a8b91"
+    }
   },
   "governance": {
     "UpgradeTimelock7d": "0x3D3C41419Ab401cd25055E8f9421D7D96d887885",
