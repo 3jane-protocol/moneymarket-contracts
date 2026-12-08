@@ -6,8 +6,10 @@ import {Script} from "forge-std/Script.sol";
 import {TimelockController} from "../../../lib/openzeppelin/contracts/governance/TimelockController.sol";
 
 /// @notice Recreates the Ethereum governance timelocks on Base at their Ethereum addresses.
-/// @dev Pinned to solc 0.8.22 because the 24-hour timelock's runtime must match Ethereum's byte for byte; run these
-/// scripts under the default Foundry profile (via-IR, 999999 runs, Shanghai), not the `script` profile (Cancun).
+/// @dev Pinned to solc 0.8.22 and run under the default Foundry profile (via-IR, 999999 runs, Shanghai), not the
+/// `script` profile (Cancun). The two Ethereum timelocks differ in one setting: the 24-hour build appends CBOR metadata
+/// and the 7-day build does not, so the 7-day script runs with `FOUNDRY_CBOR_METADATA=false`. Each script checks its
+/// compiled bytecode against Ethereum's before broadcasting.
 abstract contract BaseGovernanceTimelocks is Script {
     uint256 internal constant BASE_CHAIN_ID = 8453;
 
@@ -29,34 +31,27 @@ abstract contract BaseGovernanceTimelocks is Script {
     bytes32 internal constant UPGRADE_RUNTIME_CODEHASH =
         0xf7ae5c490a52555d372e0bc87da43abe3e15a36c2be22c2c45bdcd3e29f252b6;
 
-    /// @dev Deterministic CREATE2 deployer (Arachnid); calldata is `salt ‖ initcode`.
+    /// @dev Deterministic CREATE2 deployer (Arachnid): calldata is `salt ‖ initcode`.
     address internal constant CREATE2_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-    /// @dev Calldata of Ethereum tx 0xb4161b644e0aeacbffd16ebadc6504df8da933d0a7c1fb1da7fe0a3583c54354, verbatim.
-    string internal constant UPGRADE_CREATE2_CALLDATA_PATH =
-        "script/deploy/governance/data/UpgradeTimelock7d.create2.hex";
-    bytes32 internal constant UPGRADE_CREATE2_CALLDATA_HASH =
-        0x36191147a2e6268c9f07da82b8df04875f2c6d333005e85a337675fd3efea6d5;
+    bytes32 internal constant UPGRADE_SALT = bytes32("3jane-7d");
+    /// @dev Initcode of Ethereum tx 0xb4161b644e0aeacbffd16ebadc6504df8da933d0a7c1fb1da7fe0a3583c54354.
+    bytes32 internal constant UPGRADE_INITCODE_HASH =
+        0xb3cb714456027584e2aa2e9381e444cb9ec2db6ed104f864d22c6e17ff4e5213;
 
     bytes32 internal constant DEFAULT_ADMIN_ROLE = 0x00;
     bytes32 internal constant PROPOSER_ROLE = keccak256("PROPOSER_ROLE");
     bytes32 internal constant EXECUTOR_ROLE = keccak256("EXECUTOR_ROLE");
     bytes32 internal constant CANCELLER_ROLE = keccak256("CANCELLER_ROLE");
 
-    function _upgradeCreate2Calldata() internal view returns (bytes memory data) {
-        data = vm.parseBytes(vm.readFile(UPGRADE_CREATE2_CALLDATA_PATH));
-        require(keccak256(data) == UPGRADE_CREATE2_CALLDATA_HASH, "7d calldata hash mismatch");
-    }
-
-    function _predictUpgradeTimelock(bytes memory data) internal pure returns (address) {
-        bytes32 salt;
-        assembly {
-            salt := mload(add(data, 32))
-        }
-        bytes memory initcode = new bytes(data.length - 32);
-        for (uint256 i; i < initcode.length; ++i) {
-            initcode[i] = data[i + 32];
-        }
-        return vm.computeCreate2Address(salt, keccak256(initcode), CREATE2_DEPLOYER);
+    /// @dev The 7-day timelock's constructor arguments as deployed on Ethereum: executors are the Safe and the
+    /// deployer.
+    function _upgradeInitcode() internal pure returns (bytes memory initcode) {
+        address[] memory executors = new address[](2);
+        executors[0] = MAIN_SAFE;
+        executors[1] = ORIGINAL_DEPLOYER;
+        initcode = abi.encodePacked(
+            type(TimelockController).creationCode, abi.encode(UPGRADE_DELAY, _mainSafeOnly(), executors, address(0))
+        );
     }
 
     /// @dev The 24-hour timelock is recreated directly in its current Ethereum role state.
@@ -99,8 +94,8 @@ abstract contract BaseGovernanceTimelocks is Script {
         require(!t.hasRole(EXECUTOR_ROLE, ORIGINAL_DEPLOYER), "deployer is executor");
     }
 
-    /// @dev Fresh replay state: executors are the Safe and the original deployer, as deployed on Ethereum.
-    function _verifyUpgradeTimelockAsReplayed() internal view {
+    /// @dev Deploy-time state: executors are the Safe and the original deployer, as deployed on Ethereum.
+    function _verifyUpgradeTimelockAsDeployed() internal view {
         require(UPGRADE_TIMELOCK_7D.codehash == UPGRADE_RUNTIME_CODEHASH, "7d runtime differs from Ethereum");
         _verifyCommon(UPGRADE_TIMELOCK_7D, UPGRADE_DELAY);
     }

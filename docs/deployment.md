@@ -116,13 +116,13 @@ The two addresses are reproduced differently, so the order matters:
 
 | Timelock | How its address is fixed | Recreated by |
 |---|---|---|
-| 7-day | CREATE2 through `0x4e59b448…956C` with salt `3jane-7d`: depends on the exact initcode, not the sender | `ReplayUpgradeTimelock7d` replays Ethereum tx `0xb4161b64…4354` verbatim (calldata pinned by hash in `script/deploy/governance/data/`) |
+| 7-day | CREATE2 through `0x4e59b448…956C` with salt `3jane-7d`: depends on the exact initcode, not the sender | `DeployUpgradeTimelock7d`, compiled with `FOUNDRY_CBOR_METADATA=false` (the Ethereum 7-day build has no CBOR metadata) and its deploy-time constructor arguments |
 | 24-hour | The deployer's CREATE address at nonce 153: depends on sender and nonce, not the initcode | `DeployParametersTimelock24h`, sent by the deployer at exactly nonce 153, with the current Ethereum role state as constructor arguments |
 
 Procedure (Base only; each script refuses to run out of order or on the wrong chain):
 
-1. `ReplayUpgradeTimelock7d`, from any account except the deployer (a deployer transaction would spend a nonce).
-   The replay recreates the deploy-time state: executors are the Safe and the deployer. `0x1B54…` is not an
+1. `DeployUpgradeTimelock7d`, from any account except the deployer (a deployer transaction would spend a nonce).
+   It checks the initcode hash against Ethereum's before broadcasting. It recreates the deploy-time state: executors are the Safe and the deployer. `0x1B54…` is not an
    executor on the Base 7-day timelock until the Safe grants it through that timelock; the Safe can execute meanwhile.
 2. Bring the deployer's Base nonce to 153. This is done outside this repository. The deployer key must send nothing
    else on Base until step 3.
@@ -134,7 +134,7 @@ Procedure (Base only; each script refuses to run out of order or on the wrong ch
 
 ```bash
 # 1 (any funded account other than the deployer)
-forge script script/deploy/governance/ReplayUpgradeTimelock7d.s.sol --rpc-url $BASE_RPC_URL --account <other> --broadcast
+FOUNDRY_CBOR_METADATA=false forge script script/deploy/governance/DeployUpgradeTimelock7d.s.sol --rpc-url $BASE_RPC_URL --account <other> --broadcast
 # 3 and 4 (deployer keystore; --sender must be the deployer)
 forge script script/deploy/governance/DeployParametersTimelock24h.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
 forge script script/deploy/governance/RenounceDeployerExecutor7d.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast

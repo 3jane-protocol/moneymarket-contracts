@@ -14,7 +14,6 @@ fs_permissions = [
     { access = "read", path = "out/LCCConfigLib.sol" },
     { access = "read", path = "out/LCCExitLib.sol" },
     { access = "read", path = "out/LCCVaultFactory.sol" },
-    { access = "read", path = "script/deploy/governance/data" },
 ]
 # LCCVault pins optimizer_runs = 150 (24,268 B runtime after extracting exit accounting to LCCExitLib, leaving 108 B
 # below the 24,376 release ceiling and 308 B below EIP-170). The active-only monolith measures 24,703 B, so the
