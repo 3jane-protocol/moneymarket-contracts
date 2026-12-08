@@ -104,68 +104,18 @@ those legacy declarations are callable.
   through the 24-hour parameters timelock or explicitly sign off that the floor launches disabled. Until a nonzero
   configuration is verified, do not describe the source-level floor as an active reserve.
 
-## Base Governance Timelocks
+## Base Governance
 
-Base governance mirrors Ethereum at the same addresses: the main Safe (already live, same 3-of-5), the 24-hour
-parameters timelock `0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2`, and the 7-day upgrade timelock
-`0x3D3C41419Ab401cd25055E8f9421D7D96d887885`. Both Ethereum timelocks today have proposer and canceller = Safe,
-executor = Safe and `0x1B542b6Ab19f169204a7226b3a452C98038bd384` (which replaced the deployer
-`0x1226858E04b9d077258F153275613734421cD06B` in blocks 26324045 and 26511251), and admin = the timelock itself.
-
-The two addresses are reproduced differently:
-
-| Timelock | How its address is fixed | Recreated by |
-|---|---|---|
-| 7-day | CREATE2 through `0x4e59b448…956C` with salt `3jane-7d`: depends on the exact initcode, not the sender | `DeployUpgradeTimelock7d`, compiled with `FOUNDRY_CBOR_METADATA=false` (the Ethereum 7-day build has no CBOR metadata) and its deploy-time constructor arguments |
-| 24-hour | The deployer's CREATE address at nonce 153: depends on sender and nonce, not the initcode | `DeployParametersTimelock24h`, sent by the deployer at exactly nonce 153, with the current Ethereum role state as constructor arguments |
-
-Procedure (Base only; every transaction is sent by the deployer, and each script refuses to run out of order or on the
-wrong chain):
-
-1. Bring the deployer's Base nonce to 153. This is done outside this repository. The deployer key must send nothing
-   else on Base until step 2.
-2. `DeployParametersTimelock24h` at nonce 153, under the default Foundry profile (not `script`: Cancun changes the
-   bytecode). Before broadcasting it checks the nonce, the predicted address, and that the compiled runtime hashes to
-   Ethereum's, so a wrong compile cannot burn nonce 153.
-3. `DeployUpgradeTimelock7d` with `FOUNDRY_CBOR_METADATA=false`. It checks the initcode hash against Ethereum's,
-   deploys through the CREATE2 deployer, then renounces the deployer's executor role in the same run. `0x1B54…` is not
-   an executor on the Base 7-day timelock until the Safe grants it through that timelock; the Safe can execute
-   meanwhile.
-4. Record both timelocks under `base.governance` in `deployments/production.json`.
-
-```bash
-# 2
-forge script script/deploy/governance/DeployParametersTimelock24h.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
-# 3
-FOUNDRY_CBOR_METADATA=false forge script script/deploy/governance/DeployUpgradeTimelock7d.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
-```
-
-Running a script without `--broadcast` simulates it against the live chain and sends nothing.
-
-`yarn test:forge:fork:base-governance` (needs `BASE_RPC_URL`) rehearses the whole sequence on a Base fork pinned
-before either timelock existed.
+Base governance uses the Ethereum addresses (the main Safe, the 24-hour parameters timelock and the 7-day upgrade
+timelock; see `deployments/production.json`), with the same code and role state as on Ethereum, with one exception:
+the Base 7-day timelock's only executor is the Safe. `0x1B542b6Ab19f169204a7226b3a452C98038bd384` is not an executor
+there until the Safe grants it through that timelock.
 
 ## Bytecode Verification
 
-A deployment is proven to come from this repository's source by building the source under the deployment's
-compiler settings, deploying it locally with the deployment's constructor arguments, and comparing runtime code
-with the chain. The layout follows cash-v3:
-
-- `script/utils/BytecodeChecker.sol` is the general checker (adapted from cash-v3's `ContractCodeChecker`). It
-  reverts on any mismatch, logging the differing byte ranges, in one of three modes: `Exact` (metadata included),
-  `IgnoreMetadata` (diagnostic, weaker), and `AllowAddressEmbeds` (UUPS implementations and linked libraries, whose
-  code embeds addresses that differ between the broadcast and a local deploy; each library is verified recursively).
-  `_forkOrSkip` forks a chain from an RPC env var and `_implementation` reads an EIP-1967 proxy's implementation.
-- `test/forge/bytecode-verification/Verify*.t.sol` are short per-deployment checks: fork, deploy each source with
-  `new`, call `_requireCodeMatch`. `VerifyGovernanceTimelocks.t.sol` covers the 24-hour and 7-day timelocks on
-  Ethereum and Base. Add a new file there for each deployment worth verifying.
-
-`yarn test:forge:fork:bytecode` runs them (needs `ETH_RPC_URL` and `BASE_RPC_URL`). A match holds only under the
-deployment's exact settings: solc version (set by the verifying file's pragma), Foundry profile, EVM version, and
-`FOUNDRY_CBOR_METADATA`. `_forkOrSkip` skips under a non-default profile or the other CBOR setting instead of
-reporting a false mismatch, which is why a deployment built without CBOR metadata gets its own contract and its own
-run. Deploying the reference with `new` compiles it from source every run; checking against prebuilt artifacts in
-`out/` is unsafe, since the cache can hold a build made with other settings.
+`script/utils/BytecodeChecker.sol` checks deployed runtime code against a local build of this repository's source.
+Per-deployment checks live in `test/forge/bytecode-verification/Verify*.t.sol`; run them with
+`yarn test:forge:fork:bytecode` (needs `ETH_RPC_URL` and `BASE_RPC_URL`).
 
 ## LCC Implementation Deployment
 
