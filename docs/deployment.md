@@ -122,16 +122,15 @@ The two addresses are reproduced differently, so the order matters:
 Procedure (Base only; each script refuses to run out of order or on the wrong chain):
 
 1. `ReplayUpgradeTimelock7d`, from any account except the deployer (a deployer transaction would spend a nonce).
-   The replay recreates the deploy-time state: executors are the Safe and the deployer.
+   The replay recreates the deploy-time state: executors are the Safe and the deployer. `0x1B54…` is not an
+   executor on the Base 7-day timelock until the Safe grants it through that timelock; the Safe can execute meanwhile.
 2. Bring the deployer's Base nonce to 153. This is done outside this repository. The deployer key must send nothing
    else on Base until step 3.
 3. `DeployParametersTimelock24h`, as the deployer. It checks the nonce, the predicted address, and that the locally
    compiled runtime hashes to Ethereum's before broadcasting, so a wrong compiler profile cannot burn nonce 153. Run it
    under the default Foundry profile, not `script` (Cancun changes the bytecode).
 4. `RenounceDeployerExecutor7d`, as the deployer: drops its executor role on the 7-day timelock immediately.
-5. The Safe grants `0x1B54…` the executor role on the 7-day timelock through that timelock:
-   `PrintUpgradeTimelockExecutorGrant` prints the `schedule` and `execute` calldata; execute after 7 days.
-6. Record both timelocks under `base.governance` in `deployments/production.json`.
+5. Record both timelocks under `base.governance` in `deployments/production.json`.
 
 ```bash
 # 1 (any funded account other than the deployer)
@@ -139,14 +138,12 @@ forge script script/deploy/governance/ReplayUpgradeTimelock7d.s.sol --rpc-url $B
 # 3 and 4 (deployer keystore; --sender must be the deployer)
 forge script script/deploy/governance/DeployParametersTimelock24h.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
 forge script script/deploy/governance/RenounceDeployerExecutor7d.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
-# 5 (read-only; prints the Safe calls and the operation state)
-forge script script/deploy/governance/PrintUpgradeTimelockExecutorGrant.s.sol --rpc-url $BASE_RPC_URL
 ```
 
 Running a script without `--broadcast` simulates it against the live chain and sends nothing.
 
 `yarn test:forge:fork:base-governance` (needs `BASE_RPC_URL`) rehearses the whole sequence on a Base fork pinned
-before either timelock existed and checks the end state matches Ethereum on both.
+before either timelock existed.
 
 ## LCC Implementation Deployment
 

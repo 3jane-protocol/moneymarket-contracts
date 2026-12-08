@@ -8,7 +8,7 @@ import {BaseGovernanceTimelocks} from "./BaseGovernanceTimelocks.sol";
 
 /// @title RenounceDeployerExecutor7d
 /// @notice Removes the original deployer's executor role from the replayed Base 7-day timelock, as Ethereum did in
-/// block 26511251. Takes effect immediately; the matching SIGNER_EXECUTOR grant is a Safe-scheduled 7-day operation.
+/// block 26511251. Takes effect immediately.
 contract RenounceDeployerExecutor7d is BaseGovernanceTimelocks {
     function run() external {
         _requireBase();

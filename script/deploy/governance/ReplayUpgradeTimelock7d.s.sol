@@ -8,7 +8,7 @@ import {BaseGovernanceTimelocks} from "./BaseGovernanceTimelocks.sol";
 /// @title ReplayUpgradeTimelock7d
 /// @notice Recreates the 7-day upgrade timelock on Base at its Ethereum address by replaying its original CREATE2
 /// deployment verbatim. Anyone may send it; the result is the deploy-time role state (executors: Safe and the original
-/// deployer), which `RenounceDeployerExecutor7d` and a Safe-scheduled grant then bring in line with Ethereum.
+/// deployer).
 contract ReplayUpgradeTimelock7d is BaseGovernanceTimelocks {
     function run() external returns (address timelock) {
         _requireBase();
@@ -32,6 +32,6 @@ contract ReplayUpgradeTimelock7d is BaseGovernanceTimelocks {
 
         _verifyUpgradeTimelockAsReplayed();
         console2.log("UpgradeTimelock7d:", timelock);
-        console2.log("Next: RenounceDeployerExecutor7d (after the 24h timelock), then Safe grants SIGNER_EXECUTOR");
+        console2.log("Next: RenounceDeployerExecutor7d, after the 24h timelock exists");
     }
 }

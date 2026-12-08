@@ -6,13 +6,10 @@ import {Test} from "forge-std/Test.sol";
 import {TimelockController} from "../../../lib/openzeppelin/contracts/governance/TimelockController.sol";
 import {BaseGovernanceTimelocks} from "../../../script/deploy/governance/BaseGovernanceTimelocks.sol";
 import {DeployParametersTimelock24h} from "../../../script/deploy/governance/DeployParametersTimelock24h.s.sol";
-import {
-    PrintUpgradeTimelockExecutorGrant
-} from "../../../script/deploy/governance/PrintUpgradeTimelockExecutorGrant.s.sol";
 import {RenounceDeployerExecutor7d} from "../../../script/deploy/governance/RenounceDeployerExecutor7d.s.sol";
 import {ReplayUpgradeTimelock7d} from "../../../script/deploy/governance/ReplayUpgradeTimelock7d.s.sol";
 
-/// @notice Rehearses recreating both Ethereum timelocks on a Base fork and checks the end state matches Ethereum.
+/// @notice Rehearses recreating both Ethereum timelocks on a Base fork at their Ethereum addresses.
 /// @dev Skipped unless BASE_RPC_URL is set. Pinned to a Base block before either timelock existed there. Run with
 /// `yarn test:forge:fork:base-governance` (default profile, so the 24h runtime compiles as on Ethereum).
 contract BaseGovernanceTimelocksForkTest is Test, BaseGovernanceTimelocks {
@@ -67,38 +64,19 @@ contract BaseGovernanceTimelocksForkTest is Test, BaseGovernanceTimelocks {
         script.run();
     }
 
-    /// @dev Full sequence in production order, ending in the Ethereum role state on both timelocks.
-    function test_fullSequence_endStateMatchesEthereum() public {
+    /// @dev Full sequence in production order.
+    function test_fullSequence_endState() public {
         new ReplayUpgradeTimelock7d().run();
         vm.setNonce(ORIGINAL_DEPLOYER, PARAMETERS_TIMELOCK_NONCE);
         new DeployParametersTimelock24h().run();
         new RenounceDeployerExecutor7d().run();
 
-        PrintUpgradeTimelockExecutorGrant grant = new PrintUpgradeTimelockExecutorGrant();
-        bytes memory scheduleData = grant.scheduleCalldata();
-        bytes memory executeData = grant.executeCalldata();
-
-        vm.prank(MAIN_SAFE);
-        (bool ok,) = UPGRADE_TIMELOCK_7D.call(scheduleData);
-        assertTrue(ok, "schedule");
-
-        vm.warp(block.timestamp + UPGRADE_DELAY - 1);
-        vm.prank(MAIN_SAFE);
-        (ok,) = UPGRADE_TIMELOCK_7D.call(executeData);
-        assertFalse(ok, "executed before delay");
-
-        vm.warp(block.timestamp + 1);
-        vm.prank(MAIN_SAFE);
-        (ok,) = UPGRADE_TIMELOCK_7D.call(executeData);
-        assertTrue(ok, "execute");
-
         _verifyParametersTimelock();
         _verifyUpgradeTimelockAsReplayed();
-        for (uint256 i; i < 2; ++i) {
-            TimelockController t = TimelockController(payable(i == 0 ? PARAMETERS_TIMELOCK_24H : UPGRADE_TIMELOCK_7D));
-            assertTrue(t.hasRole(EXECUTOR_ROLE, SIGNER_EXECUTOR), "signer executor");
-            assertFalse(t.hasRole(EXECUTOR_ROLE, ORIGINAL_DEPLOYER), "deployer executor");
-            assertFalse(t.hasRole(PROPOSER_ROLE, SIGNER_EXECUTOR), "signer proposer");
-        }
+        TimelockController upgrade = TimelockController(payable(UPGRADE_TIMELOCK_7D));
+        assertFalse(upgrade.hasRole(EXECUTOR_ROLE, ORIGINAL_DEPLOYER), "deployer executor on 7d");
+        // The signer executor is granted on the 7d later, through its own 7-day schedule; the Safe executes until then.
+        assertFalse(upgrade.hasRole(EXECUTOR_ROLE, SIGNER_EXECUTOR), "signer executor on 7d");
+        assertTrue(TimelockController(payable(PARAMETERS_TIMELOCK_24H)).hasRole(EXECUTOR_ROLE, SIGNER_EXECUTOR));
     }
 }
