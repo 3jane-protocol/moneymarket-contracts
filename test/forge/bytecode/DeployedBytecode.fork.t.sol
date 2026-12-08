@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-pragma solidity >=0.8.22 <0.9.0;
+// Pinned to 0.8.22 because it imports the timelock scripts, which are. A file and its imports compile under one solc,
+// so a deployment built with another version (e.g. LCC on 0.8.35) needs a sibling file with that pragma.
+pragma solidity 0.8.22;
 
-import {console2} from "forge-std/console2.sol";
+import {Test, console2} from "forge-std/Test.sol";
+import {stdJson} from "forge-std/StdJson.sol";
+
+import {TimelockController} from "../../../lib/openzeppelin/contracts/governance/TimelockController.sol";
+import {BaseGovernanceTimelocks} from "../../../script/deploy/governance/BaseGovernanceTimelocks.sol";
+
+/// Every bytecode check for deployed contracts lives in this file. To cover a new deployment, add a test to the suite
+/// matching its build settings (`DeployedBytecodeForkTest` for CBOR metadata on, `DeployedBytecodeNoCborForkTest` for
+/// `FOUNDRY_CBOR_METADATA=false`): fork its chain, deploy the source locally with `new` and the deployment's
+/// constructor arguments, and call `_requireCodeMatch`. Read addresses from `deployments/production.json`.
+/// Run with `yarn test:forge:fork:bytecode`.
 
 /// @title BytecodeChecker
 /// @notice Proves that deployed runtime code was built from this repository's source: deploy a local reference from
@@ -199,5 +211,108 @@ abstract contract BytecodeChecker {
             value = (value << 8) | uint8(code[offset + k]);
         }
         return address(uint160(value));
+    }
+}
+
+/// @notice Forks a chain named in `deployments/production.json` and reads addresses from it.
+/// @dev A match needs the deployment's compiler settings: the default profile and the CBOR setting the suite names.
+/// Under other settings, or without the chain's RPC env var, tests skip rather than report a false mismatch.
+abstract contract DeployedBytecodeForkBase is Test, BytecodeChecker, BaseGovernanceTimelocks {
+    using stdJson for string;
+
+    string internal registry;
+
+    /// @dev Whether this suite's deployments were built with CBOR metadata.
+    function _cborMetadata() internal pure virtual returns (bool);
+
+    function setUp() public {
+        registry = vm.readFile("deployments/production.json");
+    }
+
+    /// @dev Forks `chain` ("ethereum" or "base") at its latest block; false (and the test skips) when not runnable.
+    function _fork(string memory chain) internal returns (bool) {
+        string memory profile = vm.envOr("FOUNDRY_PROFILE", string("default"));
+        bool cborOff = keccak256(bytes(vm.envOr("FOUNDRY_CBOR_METADATA", string("")))) == keccak256("false");
+        if (keccak256(bytes(profile)) != keccak256("default") || cborOff == _cborMetadata()) {
+            vm.skip(true);
+            return false;
+        }
+        string memory rpcUrl;
+        if (keccak256(bytes(chain)) == keccak256("base")) {
+            rpcUrl = vm.envOr("BASE_RPC_URL", string(""));
+        } else {
+            rpcUrl = vm.envOr("MAINNET_RPC_URL", string(""));
+            if (bytes(rpcUrl).length == 0) rpcUrl = vm.envOr("ETH_RPC_URL", string(""));
+        }
+        if (bytes(rpcUrl).length == 0) {
+            vm.skip(true);
+            return false;
+        }
+        vm.createSelectFork(rpcUrl);
+        assertEq(block.chainid, registry.readUint(string.concat(".", chain, ".chainId")), "RPC is on the wrong chain");
+        return true;
+    }
+
+    /// @dev Address at `.<chain>.<key>` in the registry, e.g. key "governance.ParametersTimelock24h".
+    function _deployed(string memory chain, string memory key) internal view returns (address) {
+        return registry.readAddress(string.concat(".", chain, ".", key));
+    }
+}
+
+/// @notice Deployments built under the default profile with CBOR metadata on.
+contract DeployedBytecodeForkTest is DeployedBytecodeForkBase {
+    function _cborMetadata() internal pure override returns (bool) {
+        return true;
+    }
+
+    // ---- 24-hour parameters timelock (solc 0.8.22, Ethereum and Base) ----
+
+    function test_ethereum_parametersTimelock24h() public {
+        _checkParametersTimelock24h("ethereum");
+    }
+
+    function test_base_parametersTimelock24h() public {
+        _checkParametersTimelock24h("base");
+    }
+
+    function _checkParametersTimelock24h(string memory chain) internal {
+        if (!_fork(chain)) return;
+        address onchain = _deployed(chain, "governance.ParametersTimelock24h");
+        assertEq(onchain, PARAMETERS_TIMELOCK_24H, "registry address");
+        // Runtime code has no constructor-dependent immutables; the current role state is used for the reference.
+        address local =
+            address(new TimelockController(PARAMETERS_DELAY, _mainSafeOnly(), _parametersExecutors(), address(0)));
+        _requireExactCodeMatch(string.concat(chain, " ParametersTimelock24h"), onchain, local);
+        assertEq(onchain.codehash, PARAMETERS_RUNTIME_CODEHASH, "pinned runtime code hash");
+    }
+}
+
+/// @notice Deployments built under the default profile with `FOUNDRY_CBOR_METADATA=false`.
+contract DeployedBytecodeNoCborForkTest is DeployedBytecodeForkBase {
+    function _cborMetadata() internal pure override returns (bool) {
+        return false;
+    }
+
+    // ---- 7-day upgrade timelock (solc 0.8.22, Ethereum and Base) ----
+
+    function test_ethereum_upgradeTimelock7d() public {
+        _checkUpgradeTimelock7d("ethereum");
+    }
+
+    function test_base_upgradeTimelock7d() public {
+        _checkUpgradeTimelock7d("base");
+    }
+
+    function _checkUpgradeTimelock7d(string memory chain) internal {
+        if (!_fork(chain)) return;
+        address onchain = _deployed(chain, "governance.UpgradeTimelock7d");
+        assertEq(onchain, UPGRADE_TIMELOCK_7D, "registry address");
+        address local;
+        bytes memory initcode = _upgradeInitcode();
+        assembly ("memory-safe") {
+            local := create(0, add(initcode, 0x20), mload(initcode))
+        }
+        _requireExactCodeMatch(string.concat(chain, " UpgradeTimelock7d"), onchain, local);
+        assertEq(onchain.codehash, UPGRADE_RUNTIME_CODEHASH, "pinned runtime code hash");
     }
 }

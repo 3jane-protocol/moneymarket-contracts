@@ -63,7 +63,7 @@ Use these scripts exactly as defined in `package.json`:
 - Fork tests: `yarn test:forge:fork`
 - LCC fork tests: `yarn test:forge:fork:lcc`
 - Fork upgrade regression tests (historical migration safety): `yarn test:forge:fork:upgrade`
-- Governance bytecode fork tests (deployed timelocks vs source): `yarn test:forge:fork:governance-bytecode`
+- Deployed bytecode fork tests (deployments vs source; all checks live in `test/forge/bytecode/DeployedBytecode.fork.t.sol`): `yarn test:forge:fork:bytecode`
 - Hardhat tests: `yarn test:hardhat`
 - Halmos checks: `yarn test:halmos`
 

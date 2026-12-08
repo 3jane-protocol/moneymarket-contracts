@@ -32,7 +32,7 @@
     "test:forge:fork": "FOUNDRY_PROFILE=fork forge test --match-path 'test/forge/usd3/fork/**/*.t.sol' -vvv",
     "test:forge:fork:lcc": "FOUNDRY_PROFILE=fork FOUNDRY_TEST=test/forge/lcc/fork FOUNDRY_EVM_VERSION=cancun forge test --match-path 'test/forge/lcc/fork/**/*.t.sol' -vvv",
     "test:forge:fork:base-governance": "FOUNDRY_TEST=test/forge/governance forge test --match-contract BaseParametersTimelock24hForkTest -vvv && FOUNDRY_CBOR_METADATA=false FOUNDRY_TEST=test/forge/governance forge test --match-contract BaseUpgradeTimelock7dForkTest -vvv",
-    "test:forge:fork:governance-bytecode": "FOUNDRY_TEST=test/forge/governance forge test --match-contract GovernanceBytecode24hForkTest -vv && FOUNDRY_CBOR_METADATA=false FOUNDRY_TEST=test/forge/governance forge test --match-contract GovernanceBytecode7dForkTest -vv",
+    "test:forge:fork:bytecode": "FOUNDRY_TEST=test/forge/bytecode forge test --match-contract DeployedBytecodeForkTest -vv && FOUNDRY_CBOR_METADATA=false FOUNDRY_TEST=test/forge/bytecode forge test --match-contract DeployedBytecodeNoCborForkTest -vv",
     "test:forge:fork:upgrade":"FOUNDRY_PROFILE=fork forge test --match-contract USD3UpgradeForkTest -vvv",
     "test:forge:coverage": "FOUNDRY_PROFILE=test forge coverage --ir-minimum",
     "test:forge:snapshot": "FOUNDRY_PROFILE=test forge snapshot",

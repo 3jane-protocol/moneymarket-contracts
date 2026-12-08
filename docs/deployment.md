@@ -149,24 +149,23 @@ before either timelock existed.
 
 A deployment is proven to come from this repository's source by building the source under the deployment's
 compiler settings, deploying it locally with the deployment's constructor arguments, and comparing runtime code
-with the chain. `script/utils/BytecodeChecker.sol` holds the comparison (adapted from cash-v3) and reverts on any
-mismatch, logging the differing byte ranges. It has three modes: `exact` (the default, metadata included),
-`ignore-metadata` (diagnostic, weaker), and `address-embeds` (UUPS implementations and linked libraries, whose code
-embeds addresses that differ between the broadcast and a local deploy; each library is verified recursively).
+with the chain. Every such check lives in one file, `test/forge/bytecode/DeployedBytecode.fork.t.sol`, which also
+holds the comparison (`BytecodeChecker`, adapted from cash-v3). It reverts on any mismatch, logging the differing byte
+ranges, in one of three modes: `Exact` (metadata included), `IgnoreMetadata` (diagnostic, weaker), and
+`AllowAddressEmbeds` (UUPS implementations and linked libraries, whose code embeds addresses that differ between the
+broadcast and a local deploy; each library is verified recursively).
+
+Run it with `yarn test:forge:fork:bytecode` (needs `BASE_RPC_URL` and `MAINNET_RPC_URL` or `ETH_RPC_URL`). It reads
+addresses from `deployments/production.json` and currently checks the 24-hour and 7-day timelocks on Ethereum and
+Base.
 
 A match holds only under the deployment's exact settings: solc version, Foundry profile, EVM version, and
-`FOUNDRY_CBOR_METADATA`. Checks therefore live in fork tests that import the source through a file pinned to the
-deployment's solc and deploy it with `new`, so every run compiles the reference itself. A standalone script reading
-artifacts from `out/` would be unsafe: a source with a floating pragma builds with the newest installed solc, and the
-cache can hold a build made with other settings.
-
-`test/forge/governance/GovernanceBytecode.fork.t.sol` checks the 24-hour and 7-day timelocks
-on Ethereum and Base, reading their addresses from `deployments/production.json`. Run it with
-`yarn test:forge:fork:governance-bytecode` (needs `BASE_RPC_URL` and `MAINNET_RPC_URL` or `ETH_RPC_URL`). The two
-timelocks were built with different CBOR settings, so the command runs two suites; each skips under the other's
-settings, under a non-default profile, or without its RPC. To cover another deployment, add a test that inherits
-`BytecodeChecker`, imports the source under its deployment pragma, deploys it locally with the deployment's
-constructor arguments, and calls `_requireCodeMatch`.
+`FOUNDRY_CBOR_METADATA`. The tests deploy the reference with `new`, so every run compiles it from source; a check
+against prebuilt artifacts in `out/` would be unsafe, since the cache can hold a build made with other settings. The
+file has one suite per CBOR setting (`DeployedBytecodeForkTest`, `DeployedBytecodeNoCborForkTest`), run separately by
+the yarn command; each skips under the other's settings, under a non-default profile, or without its RPC. To cover a
+new deployment, add a test to the suite matching its build. The file is pinned to solc 0.8.22, and a file and its
+imports compile under one solc, so a deployment built with another version needs a sibling file with that pragma.
 
 ## LCC Implementation Deployment
 
