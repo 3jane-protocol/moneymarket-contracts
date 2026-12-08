@@ -10,6 +10,16 @@ The live-controller rows below were read at mainnet block `25741635`; the LCC ro
 topology because no facility vault exists yet. They are a monitoring baseline, not immutable properties. Re-read live
 roles before every deployment, upgrade, or role-sensitive incident action, and verify each LCC address after deployment.
 
+Deployed production addresses are recorded in `deployments/production.json`, keyed by chain (`ethereum`, `base`),
+each with its `chainId` and the same section names (`contracts`, `lcc`, `governance`). Ethereum holds the core
+contracts, governance, and the LCC family; Base holds governance only. Only deployed addresses are listed, never
+placeholders. It lists the addresses callers use (proxies, not implementations), so a proxy upgrade leaves it
+unchanged; update it in the same change as any new deployment, replacement of a non-proxy contract, or vault creation.
+The Base `MainSafe` is the same address as on Ethereum, redeployed from its original creation and reconfigured to the
+same 3-of-5 owner set and threshold. ProxyAdmins are not listed: each OpenZeppelin 5 transparent proxy fixes its own
+ProxyAdmin at construction, so read it from the proxy's EIP-1967 admin slot (`cast admin <proxy>`) and verify that
+admin's `owner()`.
+
 | Surface | Controller / required owner | Delay / role |
 |---|---|---|
 | ProxyAdmins for USD3, sUSD3, MorphoCredit, ProtocolConfig, and the rate model | `0x3d3C41419aB401CD25055E8F9421D7D96D887885` | 7-day timelock (`getMinDelay() = 604800`) |
