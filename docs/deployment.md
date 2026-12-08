@@ -149,23 +149,23 @@ before either timelock existed.
 
 A deployment is proven to come from this repository's source by building the source under the deployment's
 compiler settings, deploying it locally with the deployment's constructor arguments, and comparing runtime code
-with the chain. Every such check lives in one file, `test/forge/bytecode/DeployedBytecode.fork.t.sol`, which also
-holds the comparison (`BytecodeChecker`, adapted from cash-v3). It reverts on any mismatch, logging the differing byte
-ranges, in one of three modes: `Exact` (metadata included), `IgnoreMetadata` (diagnostic, weaker), and
-`AllowAddressEmbeds` (UUPS implementations and linked libraries, whose code embeds addresses that differ between the
-broadcast and a local deploy; each library is verified recursively).
+with the chain. The layout follows cash-v3:
 
-Run it with `yarn test:forge:fork:bytecode` (needs `BASE_RPC_URL` and `MAINNET_RPC_URL` or `ETH_RPC_URL`). It reads
-addresses from `deployments/production.json` and currently checks the 24-hour and 7-day timelocks on Ethereum and
-Base.
+- `script/utils/BytecodeChecker.sol` is the general checker (adapted from cash-v3's `ContractCodeChecker`). It
+  reverts on any mismatch, logging the differing byte ranges, in one of three modes: `Exact` (metadata included),
+  `IgnoreMetadata` (diagnostic, weaker), and `AllowAddressEmbeds` (UUPS implementations and linked libraries, whose
+  code embeds addresses that differ between the broadcast and a local deploy; each library is verified recursively).
+  `_forkOrSkip` forks a chain from an RPC env var and `_implementation` reads an EIP-1967 proxy's implementation.
+- `test/forge/bytecode-verification/Verify*.t.sol` are short per-deployment checks: fork, deploy each source with
+  `new`, call `_requireCodeMatch`. `VerifyGovernanceTimelocks.t.sol` covers the 24-hour and 7-day timelocks on
+  Ethereum and Base. Add a new file there for each deployment worth verifying.
 
-A match holds only under the deployment's exact settings: solc version, Foundry profile, EVM version, and
-`FOUNDRY_CBOR_METADATA`. The tests deploy the reference with `new`, so every run compiles it from source; a check
-against prebuilt artifacts in `out/` would be unsafe, since the cache can hold a build made with other settings. The
-file has one suite per CBOR setting (`DeployedBytecodeForkTest`, `DeployedBytecodeNoCborForkTest`), run separately by
-the yarn command; each skips under the other's settings, under a non-default profile, or without its RPC. To cover a
-new deployment, add a test to the suite matching its build. The file is pinned to solc 0.8.22, and a file and its
-imports compile under one solc, so a deployment built with another version needs a sibling file with that pragma.
+`yarn test:forge:fork:bytecode` runs them (needs `ETH_RPC_URL` and `BASE_RPC_URL`). A match holds only under the
+deployment's exact settings: solc version (set by the verifying file's pragma), Foundry profile, EVM version, and
+`FOUNDRY_CBOR_METADATA`. `_forkOrSkip` skips under a non-default profile or the other CBOR setting instead of
+reporting a false mismatch, which is why a deployment built without CBOR metadata gets its own contract and its own
+run. Deploying the reference with `new` compiles it from source every run; checking against prebuilt artifacts in
+`out/` is unsafe, since the cache can hold a build made with other settings.
 
 ## LCC Implementation Deployment
 

@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Pinned to 0.8.22 because it imports the timelock scripts, which are. A file and its imports compile under one solc,
-// so a deployment built with another version (e.g. LCC on 0.8.35) needs a sibling file with that pragma.
-pragma solidity 0.8.22;
+pragma solidity >=0.8.22 <0.9.0;
 
-import {Test, console2} from "forge-std/Test.sol";
-import {stdJson} from "forge-std/StdJson.sol";
-
-import {TimelockController} from "../../../lib/openzeppelin/contracts/governance/TimelockController.sol";
-import {BaseGovernanceTimelocks} from "../../../script/deploy/governance/BaseGovernanceTimelocks.sol";
-
-/// Every bytecode check for deployed contracts lives in this file. To cover a new deployment, add a test to the suite
-/// matching its build settings (`DeployedBytecodeForkTest` for CBOR metadata on, `DeployedBytecodeNoCborForkTest` for
-/// `FOUNDRY_CBOR_METADATA=false`): fork its chain, deploy the source locally with `new` and the deployment's
-/// constructor arguments, and call `_requireCodeMatch`. Read addresses from `deployments/production.json`.
-/// Run with `yarn test:forge:fork:bytecode`.
+import {console2} from "forge-std/console2.sol";
+import {Vm} from "forge-std/Vm.sol";
 
 /// @title BytecodeChecker
 /// @notice Proves that deployed runtime code was built from this repository's source: deploy a local reference from
@@ -31,6 +20,9 @@ import {BaseGovernanceTimelocks} from "../../../script/deploy/governance/BaseGov
 ///    binding, where the local address holds code. Needed for UUPS implementations (they embed their own address) and
 ///    contracts calling linked libraries; each library binding is checked recursively under the same rule. A contract
 ///    with no embeds finds no bindings and reduces to `Exact`.
+///
+/// Usage: write a `Verify*.t.sol` in `test/forge/bytecode-verification/` that inherits this, forks with `_forkOrSkip`,
+/// deploys each source locally with `new` and the deployment's constructor arguments, and calls `_requireCodeMatch`.
 abstract contract BytecodeChecker {
     enum MatchMode {
         Exact,
@@ -39,10 +31,34 @@ abstract contract BytecodeChecker {
     }
 
     uint256 private constant _MAX_LOGGED_SEGMENTS = 8;
+    Vm private constant _VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    /// @dev EIP-1967 implementation slot.
+    bytes32 private constant _IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
     /// @dev `local => on-chain` bindings found while reconciling address embeds; reset per top-level check.
     address[] private _bindingLocal;
     address[] private _bindingOnchain;
+
+    /// @notice Forks the chain behind env var `rpcEnv` at its latest block, or skips the test (returning false) when
+    /// that var is unset or the run's build settings differ from the deployment's: a non-default `FOUNDRY_PROFILE`, or
+    /// a `FOUNDRY_CBOR_METADATA` setting other than `cborMetadata`. Skipping beats reporting a false mismatch.
+    function _forkOrSkip(string memory rpcEnv, bool cborMetadata) internal returns (bool) {
+        bool defaultProfile =
+            keccak256(bytes(_VM.envOr("FOUNDRY_PROFILE", string("default")))) == keccak256(bytes("default"));
+        bool cborOn = keccak256(bytes(_VM.envOr("FOUNDRY_CBOR_METADATA", string("true")))) != keccak256(bytes("false"));
+        string memory rpcUrl = _VM.envOr(rpcEnv, string(""));
+        if (!defaultProfile || cborOn != cborMetadata || bytes(rpcUrl).length == 0) {
+            _VM.skip(true);
+            return false;
+        }
+        _VM.createSelectFork(rpcUrl);
+        return true;
+    }
+
+    /// @notice The implementation behind an EIP-1967 proxy, which is what gets compared for a proxied contract.
+    function _implementation(address proxy) internal view returns (address) {
+        return address(uint160(uint256(_VM.load(proxy, _IMPLEMENTATION_SLOT))));
+    }
 
     /// @notice Reverts unless `onchain` and `local` have matching runtime code under `mode`.
     function _requireCodeMatch(string memory label, address onchain, address local, MatchMode mode) internal {
@@ -211,108 +227,5 @@ abstract contract BytecodeChecker {
             value = (value << 8) | uint8(code[offset + k]);
         }
         return address(uint160(value));
-    }
-}
-
-/// @notice Forks a chain named in `deployments/production.json` and reads addresses from it.
-/// @dev A match needs the deployment's compiler settings: the default profile and the CBOR setting the suite names.
-/// Under other settings, or without the chain's RPC env var, tests skip rather than report a false mismatch.
-abstract contract DeployedBytecodeForkBase is Test, BytecodeChecker, BaseGovernanceTimelocks {
-    using stdJson for string;
-
-    string internal registry;
-
-    /// @dev Whether this suite's deployments were built with CBOR metadata.
-    function _cborMetadata() internal pure virtual returns (bool);
-
-    function setUp() public {
-        registry = vm.readFile("deployments/production.json");
-    }
-
-    /// @dev Forks `chain` ("ethereum" or "base") at its latest block; false (and the test skips) when not runnable.
-    function _fork(string memory chain) internal returns (bool) {
-        string memory profile = vm.envOr("FOUNDRY_PROFILE", string("default"));
-        bool cborOff = keccak256(bytes(vm.envOr("FOUNDRY_CBOR_METADATA", string("")))) == keccak256("false");
-        if (keccak256(bytes(profile)) != keccak256("default") || cborOff == _cborMetadata()) {
-            vm.skip(true);
-            return false;
-        }
-        string memory rpcUrl;
-        if (keccak256(bytes(chain)) == keccak256("base")) {
-            rpcUrl = vm.envOr("BASE_RPC_URL", string(""));
-        } else {
-            rpcUrl = vm.envOr("MAINNET_RPC_URL", string(""));
-            if (bytes(rpcUrl).length == 0) rpcUrl = vm.envOr("ETH_RPC_URL", string(""));
-        }
-        if (bytes(rpcUrl).length == 0) {
-            vm.skip(true);
-            return false;
-        }
-        vm.createSelectFork(rpcUrl);
-        assertEq(block.chainid, registry.readUint(string.concat(".", chain, ".chainId")), "RPC is on the wrong chain");
-        return true;
-    }
-
-    /// @dev Address at `.<chain>.<key>` in the registry, e.g. key "governance.ParametersTimelock24h".
-    function _deployed(string memory chain, string memory key) internal view returns (address) {
-        return registry.readAddress(string.concat(".", chain, ".", key));
-    }
-}
-
-/// @notice Deployments built under the default profile with CBOR metadata on.
-contract DeployedBytecodeForkTest is DeployedBytecodeForkBase {
-    function _cborMetadata() internal pure override returns (bool) {
-        return true;
-    }
-
-    // ---- 24-hour parameters timelock (solc 0.8.22, Ethereum and Base) ----
-
-    function test_ethereum_parametersTimelock24h() public {
-        _checkParametersTimelock24h("ethereum");
-    }
-
-    function test_base_parametersTimelock24h() public {
-        _checkParametersTimelock24h("base");
-    }
-
-    function _checkParametersTimelock24h(string memory chain) internal {
-        if (!_fork(chain)) return;
-        address onchain = _deployed(chain, "governance.ParametersTimelock24h");
-        assertEq(onchain, PARAMETERS_TIMELOCK_24H, "registry address");
-        // Runtime code has no constructor-dependent immutables; the current role state is used for the reference.
-        address local =
-            address(new TimelockController(PARAMETERS_DELAY, _mainSafeOnly(), _parametersExecutors(), address(0)));
-        _requireExactCodeMatch(string.concat(chain, " ParametersTimelock24h"), onchain, local);
-        assertEq(onchain.codehash, PARAMETERS_RUNTIME_CODEHASH, "pinned runtime code hash");
-    }
-}
-
-/// @notice Deployments built under the default profile with `FOUNDRY_CBOR_METADATA=false`.
-contract DeployedBytecodeNoCborForkTest is DeployedBytecodeForkBase {
-    function _cborMetadata() internal pure override returns (bool) {
-        return false;
-    }
-
-    // ---- 7-day upgrade timelock (solc 0.8.22, Ethereum and Base) ----
-
-    function test_ethereum_upgradeTimelock7d() public {
-        _checkUpgradeTimelock7d("ethereum");
-    }
-
-    function test_base_upgradeTimelock7d() public {
-        _checkUpgradeTimelock7d("base");
-    }
-
-    function _checkUpgradeTimelock7d(string memory chain) internal {
-        if (!_fork(chain)) return;
-        address onchain = _deployed(chain, "governance.UpgradeTimelock7d");
-        assertEq(onchain, UPGRADE_TIMELOCK_7D, "registry address");
-        address local;
-        bytes memory initcode = _upgradeInitcode();
-        assembly ("memory-safe") {
-            local := create(0, add(initcode, 0x20), mload(initcode))
-        }
-        _requireExactCodeMatch(string.concat(chain, " UpgradeTimelock7d"), onchain, local);
-        assertEq(onchain.codehash, UPGRADE_RUNTIME_CODEHASH, "pinned runtime code hash");
     }
 }
