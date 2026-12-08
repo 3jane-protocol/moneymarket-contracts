@@ -21,8 +21,10 @@ import {Vm} from "forge-std/Vm.sol";
 ///    contracts calling linked libraries; each library binding is checked recursively under the same rule. A contract
 ///    with no embeds finds no bindings and reduces to `Exact`.
 ///
-/// Usage: write a `Verify*.t.sol` in `test/forge/bytecode-verification/` that inherits this, forks with `_forkOrSkip`,
-/// deploys each source locally with `new` and the deployment's constructor arguments, and calls `_requireCodeMatch`.
+/// Usage: write a `Verify*.s.sol` in `script/verify/` that inherits this, deploys each source locally with `new` and
+/// the deployment's constructor arguments, and calls `_requireCodeMatch`. Deploying with `new` compiles the reference
+/// from source under the verifying file's pragma; never compare against prebuilt artifacts in `out/`, which can be
+/// stale or built with another compiler.
 abstract contract BytecodeChecker {
     enum MatchMode {
         Exact,
@@ -38,22 +40,6 @@ abstract contract BytecodeChecker {
     /// @dev `local => on-chain` bindings found while reconciling address embeds; reset per top-level check.
     address[] private _bindingLocal;
     address[] private _bindingOnchain;
-
-    /// @notice Forks the chain behind env var `rpcEnv` at its latest block, or skips the test (returning false) when
-    /// that var is unset or the run's build settings differ from the deployment's: a non-default `FOUNDRY_PROFILE`, or
-    /// a `FOUNDRY_CBOR_METADATA` setting other than `cborMetadata`. Skipping beats reporting a false mismatch.
-    function _forkOrSkip(string memory rpcEnv, bool cborMetadata) internal returns (bool) {
-        bool defaultProfile =
-            keccak256(bytes(_VM.envOr("FOUNDRY_PROFILE", string("default")))) == keccak256(bytes("default"));
-        bool cborOn = keccak256(bytes(_VM.envOr("FOUNDRY_CBOR_METADATA", string("true")))) != keccak256(bytes("false"));
-        string memory rpcUrl = _VM.envOr(rpcEnv, string(""));
-        if (!defaultProfile || cborOn != cborMetadata || bytes(rpcUrl).length == 0) {
-            _VM.skip(true);
-            return false;
-        }
-        _VM.createSelectFork(rpcUrl);
-        return true;
-    }
 
     /// @notice The implementation behind an EIP-1967 proxy, which is what gets compared for a proxied contract.
     function _implementation(address proxy) internal view returns (address) {

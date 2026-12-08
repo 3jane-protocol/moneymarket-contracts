@@ -114,8 +114,8 @@ there until the Safe grants it through that timelock.
 ## Bytecode Verification
 
 `script/utils/BytecodeChecker.sol` checks deployed runtime code against a local build of this repository's source.
-Per-deployment checks live in `test/forge/bytecode-verification/Verify*.t.sol`; run them with
-`yarn test:forge:fork:bytecode` (needs `ETH_RPC_URL` and `BASE_RPC_URL`).
+Per-deployment checks are scripts in `script/verify/`, run with `forge script` against the chain to check; each
+script's header gives its command.
 
 ## LCC Implementation Deployment
 

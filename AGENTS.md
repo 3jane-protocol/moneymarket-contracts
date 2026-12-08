@@ -63,7 +63,6 @@ Use these scripts exactly as defined in `package.json`:
 - Fork tests: `yarn test:forge:fork`
 - LCC fork tests: `yarn test:forge:fork:lcc`
 - Fork upgrade regression tests (historical migration safety): `yarn test:forge:fork:upgrade`
-- Deployed bytecode verification (`script/utils/BytecodeChecker.sol` + `test/forge/bytecode-verification/Verify*.t.sol`): `yarn test:forge:fork:bytecode`
 - Hardhat tests: `yarn test:hardhat`
 - Halmos checks: `yarn test:halmos`
 
