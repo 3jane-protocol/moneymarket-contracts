@@ -32,6 +32,8 @@
   "base": {
     "chainId": 8453,
     "governance": {
+      "UpgradeTimelock7d": "0x3D3C41419Ab401cd25055E8f9421D7D96d887885",
+      "ParametersTimelock24h": "0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2",
       "MainSafe": "0x33333333Bd7045F1A601A1E289D7AB21036fB5EF"
     }
   }
