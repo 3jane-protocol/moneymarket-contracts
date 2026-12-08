@@ -9,6 +9,7 @@ bytecode_hash = "none"
 evm_version = "shanghai"
 fs_permissions = [
     { access = "read", path = "docs/lcc-vault-storage-layout.json" },
+    { access = "read", path = "deployments/production.json" },
     { access = "read", path = "out/LCCVault.sol" },
     { access = "read", path = "out/LCCAuctionLib.sol" },
     { access = "read", path = "out/LCCConfigLib.sol" },

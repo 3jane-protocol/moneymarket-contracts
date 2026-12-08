@@ -104,6 +104,19 @@ those legacy declarations are callable.
   through the 24-hour parameters timelock or explicitly sign off that the floor launches disabled. Until a nonzero
   configuration is verified, do not describe the source-level floor as an active reserve.
 
+## Base Governance
+
+Base governance uses the Ethereum addresses (the main Safe, the 24-hour parameters timelock and the 7-day upgrade
+timelock; see `deployments/production.json`), with the same code and role state as on Ethereum, with one exception:
+the Base 7-day timelock's only executor is the Safe. `0x1B542b6Ab19f169204a7226b3a452C98038bd384` is not an executor
+there until the Safe grants it through that timelock.
+
+## Bytecode Verification
+
+`script/utils/BytecodeChecker.sol` checks deployed runtime code against a local build of this repository's source.
+Per-deployment checks are scripts in `script/verify/`, run with `forge script` against the chain to check; each
+script's header gives its command.
+
 ## LCC Implementation Deployment
 
 The canonical `LCCVault` deployment artifact is compiled for Cancun with official solc `0.8.35`, via IR, 150
