@@ -2,12 +2,11 @@
 pragma solidity >=0.8.22 <0.9.0;
 
 import {console2} from "forge-std/console2.sol";
-import {Vm} from "forge-std/Vm.sol";
 
 /// @title BytecodeChecker
 /// @notice Proves that deployed runtime code was built from this repository's source: deploy a local reference from
 /// current source with the deployment's constructor arguments, then compare runtime code. Every check reverts on a
-/// mismatch, so a script's exit code or a test's result can be trusted, and logs the mismatching byte ranges first.
+/// mismatch, so a test's result can be trusted, and logs the mismatching byte ranges first.
 /// @dev Adapted from cash-v3 `scripts/utils/ContractCodeChecker.sol`. A match only holds under the compiler settings
 /// the deployment used (profile, `FOUNDRY_CBOR_METADATA`, EVM version), so callers must run under those settings.
 ///
@@ -27,25 +26,11 @@ abstract contract BytecodeChecker {
         AllowAddressEmbeds
     }
 
-    Vm private constant _VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     uint256 private constant _MAX_LOGGED_SEGMENTS = 8;
 
     /// @dev `local => on-chain` bindings found while reconciling address embeds; reset per top-level check.
     address[] private _bindingLocal;
     address[] private _bindingOnchain;
-
-    /// @notice Deploys `artifact` (any `vm.getCode` identifier, e.g. "TimelockController.sol:TimelockController")
-    /// with ABI-encoded `constructorArgs` and returns the local reference.
-    function _deployFromArtifact(string memory artifact, bytes memory constructorArgs)
-        internal
-        returns (address local)
-    {
-        bytes memory initcode = abi.encodePacked(_VM.getCode(artifact), constructorArgs);
-        assembly ("memory-safe") {
-            local := create(0, add(initcode, 0x20), mload(initcode))
-        }
-        require(local != address(0) && local.code.length != 0, string.concat(artifact, ": local deploy failed"));
-    }
 
     /// @notice Reverts unless `onchain` and `local` have matching runtime code under `mode`.
     function _requireCodeMatch(string memory label, address onchain, address local, MatchMode mode) internal {

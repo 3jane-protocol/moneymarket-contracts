@@ -155,29 +155,18 @@ mismatch, logging the differing byte ranges. It has three modes: `exact` (the de
 embeds addresses that differ between the broadcast and a local deploy; each library is verified recursively).
 
 A match holds only under the deployment's exact settings: solc version, Foundry profile, EVM version, and
-`FOUNDRY_CBOR_METADATA`. A source with a floating pragma builds with the newest installed solc unless one is pinned,
-and the shared `out/` can hold a build made with other settings, so never verify against `out/` directly.
+`FOUNDRY_CBOR_METADATA`. Checks therefore live in fork tests that import the source through a file pinned to the
+deployment's solc and deploy it with `new`, so every run compiles the reference itself. A standalone script reading
+artifacts from `out/` would be unsafe: a source with a floating pragma builds with the newest installed solc, and the
+cache can hold a build made with other settings.
 
-**Ad hoc, any contract:** `yarn verify:bytecode` (`scripts/verify-bytecode.sh`) builds the source with an explicit
-solc into a fresh `cache/verify-bytecode/` directory, checks the artifact's compiler version and CBOR setting, then
-runs `script/utils/VerifyBytecode.s.sol`. It exits non-zero on a mismatch.
-
-```bash
-yarn verify:bytecode --rpc-url $BASE_RPC_URL --address 0x3D3C41419Ab401cd25055E8f9421D7D96d887885 \
-  --source lib/openzeppelin/contracts/governance/TimelockController.sol --contract TimelockController \
-  --solc 0.8.22 --no-cbor \
-  --args $(cast abi-encode "c(uint256,address[],address[],address)" 604800 "[$SAFE]" "[$SAFE]" 0x0000000000000000000000000000000000000000)
-```
-
-Flags: `--args` (ABI-encoded constructor arguments), `--mode exact|ignore-metadata|address-embeds`, `--no-cbor`
-(built with `FOUNDRY_CBOR_METADATA=false`). Set `FOUNDRY_PROFILE` only if the deployment used a non-default profile.
-
-**In the test suite:** `test/forge/governance/GovernanceBytecode.fork.t.sol` checks the 24-hour and 7-day timelocks
+`test/forge/governance/GovernanceBytecode.fork.t.sol` checks the 24-hour and 7-day timelocks
 on Ethereum and Base, reading their addresses from `deployments/production.json`. Run it with
 `yarn test:forge:fork:governance-bytecode` (needs `BASE_RPC_URL` and `MAINNET_RPC_URL` or `ETH_RPC_URL`). The two
 timelocks were built with different CBOR settings, so the command runs two suites; each skips under the other's
 settings, under a non-default profile, or without its RPC. To cover another deployment, add a test that inherits
-`BytecodeChecker`, imports the source under its deployment pragma, and calls `_requireCodeMatch`.
+`BytecodeChecker`, imports the source under its deployment pragma, deploys it locally with the deployment's
+constructor arguments, and calls `_requireCodeMatch`.
 
 ## LCC Implementation Deployment
 

@@ -10,8 +10,6 @@ evm_version = "shanghai"
 fs_permissions = [
     { access = "read", path = "docs/lcc-vault-storage-layout.json" },
     { access = "read", path = "deployments/production.json" },
-    # scripts/verify-bytecode.sh builds into its own artifact directory, read by VerifyBytecode.s.sol.
-    { access = "read", path = "cache/verify-bytecode" },
     { access = "read", path = "out/LCCVault.sol" },
     { access = "read", path = "out/LCCAuctionLib.sol" },
     { access = "read", path = "out/LCCConfigLib.sol" },
