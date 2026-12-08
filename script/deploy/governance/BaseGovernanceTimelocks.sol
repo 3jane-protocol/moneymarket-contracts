@@ -94,9 +94,13 @@ abstract contract BaseGovernanceTimelocks is Script {
         require(!t.hasRole(EXECUTOR_ROLE, ORIGINAL_DEPLOYER), "deployer is executor");
     }
 
-    /// @dev Deploy-time state: executors are the Safe and the original deployer, as deployed on Ethereum.
-    function _verifyUpgradeTimelockAsDeployed() internal view {
+    /// @dev Executor is the Safe only until the Safe grants SIGNER_EXECUTOR through this timelock's own 7-day delay.
+    function _verifyUpgradeTimelock() internal view {
         require(UPGRADE_TIMELOCK_7D.codehash == UPGRADE_RUNTIME_CODEHASH, "7d runtime differs from Ethereum");
         _verifyCommon(UPGRADE_TIMELOCK_7D, UPGRADE_DELAY);
+        require(
+            !TimelockController(payable(UPGRADE_TIMELOCK_7D)).hasRole(EXECUTOR_ROLE, ORIGINAL_DEPLOYER),
+            "deployer is executor"
+        );
     }
 }

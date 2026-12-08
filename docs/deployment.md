@@ -112,32 +112,32 @@ parameters timelock `0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2`, and the 7-day 
 executor = Safe and `0x1B542b6Ab19f169204a7226b3a452C98038bd384` (which replaced the deployer
 `0x1226858E04b9d077258F153275613734421cD06B` in blocks 26324045 and 26511251), and admin = the timelock itself.
 
-The two addresses are reproduced differently, so the order matters:
+The two addresses are reproduced differently:
 
 | Timelock | How its address is fixed | Recreated by |
 |---|---|---|
 | 7-day | CREATE2 through `0x4e59b448…956C` with salt `3jane-7d`: depends on the exact initcode, not the sender | `DeployUpgradeTimelock7d`, compiled with `FOUNDRY_CBOR_METADATA=false` (the Ethereum 7-day build has no CBOR metadata) and its deploy-time constructor arguments |
 | 24-hour | The deployer's CREATE address at nonce 153: depends on sender and nonce, not the initcode | `DeployParametersTimelock24h`, sent by the deployer at exactly nonce 153, with the current Ethereum role state as constructor arguments |
 
-Procedure (Base only; each script refuses to run out of order or on the wrong chain):
+Procedure (Base only; every transaction is sent by the deployer, and each script refuses to run out of order or on the
+wrong chain):
 
-1. `DeployUpgradeTimelock7d`, from any account except the deployer (a deployer transaction would spend a nonce).
-   It checks the initcode hash against Ethereum's before broadcasting. It recreates the deploy-time state: executors are the Safe and the deployer. `0x1B54…` is not an
-   executor on the Base 7-day timelock until the Safe grants it through that timelock; the Safe can execute meanwhile.
-2. Bring the deployer's Base nonce to 153. This is done outside this repository. The deployer key must send nothing
-   else on Base until step 3.
-3. `DeployParametersTimelock24h`, as the deployer. It checks the nonce, the predicted address, and that the locally
-   compiled runtime hashes to Ethereum's before broadcasting, so a wrong compiler profile cannot burn nonce 153. Run it
-   under the default Foundry profile, not `script` (Cancun changes the bytecode).
-4. `RenounceDeployerExecutor7d`, as the deployer: drops its executor role on the 7-day timelock immediately.
-5. Record both timelocks under `base.governance` in `deployments/production.json`.
+1. Bring the deployer's Base nonce to 153. This is done outside this repository. The deployer key must send nothing
+   else on Base until step 2.
+2. `DeployParametersTimelock24h` at nonce 153, under the default Foundry profile (not `script`: Cancun changes the
+   bytecode). Before broadcasting it checks the nonce, the predicted address, and that the compiled runtime hashes to
+   Ethereum's, so a wrong compile cannot burn nonce 153.
+3. `DeployUpgradeTimelock7d` with `FOUNDRY_CBOR_METADATA=false`. It checks the initcode hash against Ethereum's,
+   deploys through the CREATE2 deployer, then renounces the deployer's executor role in the same run. `0x1B54…` is not
+   an executor on the Base 7-day timelock until the Safe grants it through that timelock; the Safe can execute
+   meanwhile.
+4. Record both timelocks under `base.governance` in `deployments/production.json`.
 
 ```bash
-# 1 (any funded account other than the deployer)
-FOUNDRY_CBOR_METADATA=false forge script script/deploy/governance/DeployUpgradeTimelock7d.s.sol --rpc-url $BASE_RPC_URL --account <other> --broadcast
-# 3 and 4 (deployer keystore; --sender must be the deployer)
+# 2
 forge script script/deploy/governance/DeployParametersTimelock24h.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
-forge script script/deploy/governance/RenounceDeployerExecutor7d.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
+# 3
+FOUNDRY_CBOR_METADATA=false forge script script/deploy/governance/DeployUpgradeTimelock7d.s.sol --rpc-url $BASE_RPC_URL --account <deployer> --sender 0x1226858E04b9d077258F153275613734421cD06B --broadcast
 ```
 
 Running a script without `--broadcast` simulates it against the live chain and sends nothing.
