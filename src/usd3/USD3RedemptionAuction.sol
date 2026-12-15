@@ -5,7 +5,6 @@ import {IERC20} from "../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "../../lib/openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {AccessControl} from "../../lib/openzeppelin/contracts/access/AccessControl.sol";
 import {ReentrancyGuard} from "../../lib/openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {EIP712} from "../../lib/openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "../../lib/openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
 interface IUSD3Nav {
@@ -14,21 +13,57 @@ interface IUSD3Nav {
     function convertToAssets(uint256 shares) external view returns (uint256);
 }
 
+/// @dev The subset of Uniswap Permit2's SignatureTransfer interface this contract uses.
+interface IPermit2 {
+    struct TokenPermissions {
+        address token;
+        uint256 amount;
+    }
+
+    struct PermitTransferFrom {
+        TokenPermissions permitted;
+        uint256 nonce;
+        uint256 deadline;
+    }
+
+    struct SignatureTransferDetails {
+        address to;
+        uint256 requestedAmount;
+    }
+
+    function permitWitnessTransferFrom(
+        PermitTransferFrom calldata permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes32 witness,
+        string calldata witnessTypeString,
+        bytes calldata signature
+    ) external;
+
+    function nonceBitmap(address owner, uint256 wordPos) external view returns (uint256);
+
+    function DOMAIN_SEPARATOR() external view returns (bytes32);
+}
+
 /// @title USD3RedemptionAuction
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
 /// @notice Settles a private, discount-priced USD3 redemption book in one batch.
-/// @dev Holders sign bids off-chain and keep their USD3 in their own wallet; only 3Jane sees the book before
-/// settlement. A bid names its batch (the cutoff timestamp), the USD3 shares offered, and the discount to NAV the
-/// holder accepts. At settlement the settler submits the bids sorted by discount, deepest first, with a USDC cap:
-/// - Each bid is valid only if its signature checks out (EOA or ERC-1271) and its nonce is not cancelled.
-/// - A bid's eligible size is the lesser of its signed shares, the owner's USD3 balance and its allowance to this
-///   contract, read in the same transaction as the fill, so an eligible bid cannot fail to deliver.
-/// - Discount levels fill deepest first. The level the cap runs out in fills pro-rata by eligible size.
+/// @dev Holders sign bids off-chain as Permit2 witness transfers: one signature authorizes moving up to the bid's
+/// USD3 amount and carries the bid's discount and batch as the witness. Nothing about a bid's size or discount is
+/// on-chain before settlement. A holder's only on-chain step is a one-time USD3 approval to Permit2, which is not
+/// specific to this contract. USD3 stays in the holder's wallet until it fills.
+///
+/// At settlement the settler submits the batch's bids sorted by discount, deepest first, with a USDC cap:
+/// - A bid takes part only if its Permit2 signature verifies (EOA or ERC-1271), its deadline has not passed and its
+///   Permit2 nonce is unused.
+/// - Its eligible size is the lesser of the signed amount, the owner's USD3 balance and the owner's USD3 allowance to
+///   Permit2, read in the same transaction as the fill.
+/// - Discount levels fill deepest first; the level the cap runs out in fills pro-rata by eligible size.
 /// - Each seller receives NAV at settlement less their own signed discount. NAV is `convertToAssets` after the
 ///   latest `report()`; settlement reverts while USD3 shows a loss that `report()` has not recognised.
 /// USD3 bought goes to `sink`. USDC is pulled from the settler and paid to sellers in the same transaction.
-contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
+contract USD3RedemptionAuction is AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     /// @notice Role allowed to commit books and settle batches.
@@ -36,19 +71,31 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
 
     uint256 public constant BPS = 10_000;
 
-    bytes32 public constant BID_TYPEHASH =
-        keccak256("Bid(address owner,uint256 shares,uint16 discountBps,uint64 batch,uint256 nonce)");
+    /// @notice EIP-712 type of the witness a holder signs inside their Permit2 transfer.
+    string public constant WITNESS_TYPE_STRING =
+        "Bid witness)Bid(uint16 discountBps,uint64 batch)TokenPermissions(address token,uint256 amount)";
+    bytes32 public constant BID_TYPEHASH = keccak256("Bid(uint16 discountBps,uint64 batch)");
+    bytes32 internal constant TOKEN_PERMISSIONS_TYPEHASH = keccak256("TokenPermissions(address token,uint256 amount)");
+    bytes32 internal constant PERMIT_WITNESS_TRANSFER_FROM_TYPEHASH = keccak256(
+        abi.encodePacked(
+            "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,",
+            WITNESS_TYPE_STRING
+        )
+    );
 
-    /// @notice A holder's signed offer to sell `shares` of USD3 at `discountBps` below NAV in batch `batch`.
+    /// @notice A holder's signed offer to sell up to `shares` USD3 at `discountBps` below NAV in batch `batch`.
+    /// @dev `shares`, `nonce` and `deadline` are the Permit2 transfer fields; `discountBps` and `batch` are the
+    /// witness. The token is always USD3.
     struct Bid {
         address owner;
         uint256 shares;
         uint16 discountBps;
         uint64 batch;
         uint256 nonce;
+        uint256 deadline;
     }
 
-    /// @notice A bid as submitted to `settle`, with the owner's signature over its EIP-712 digest.
+    /// @notice A bid as submitted to `settle`, with the owner's Permit2 signature.
     struct SignedBid {
         Bid bid;
         bytes signature;
@@ -57,12 +104,14 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
     /// @notice Reason a submitted bid did not take part in settlement.
     enum SkipReason {
         BadSignature,
-        NonceCancelled,
+        Expired,
+        NonceUsed,
         Unfunded
     }
 
     IERC20 public immutable usd3;
     IERC20 public immutable usdc;
+    IPermit2 public immutable permit2;
     /// @notice Discount granularity: every bid's discount must be a multiple of this.
     uint16 public immutable tickBps;
     /// @notice Largest discount a bid may carry.
@@ -75,8 +124,6 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
 
     /// @notice Merkle root of every bid 3Jane received for a batch, committed at cutoff before settlement.
     mapping(uint64 batch => bytes32) public bookRoot;
-    /// @notice Nonces an owner has cancelled on-chain.
-    mapping(address owner => mapping(uint256 nonce => bool)) public nonceCancelled;
     /// @notice Whether an owner already took part in a batch. One bid per owner per batch.
     mapping(uint64 batch => mapping(address owner => bool)) public participated;
     /// @notice USDC a payout could not deliver (for example a blacklisted address). The owner withdraws it.
@@ -84,7 +131,6 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
 
     event SinkSet(address indexed sink);
     event BookCommitted(uint64 indexed batch, bytes32 root);
-    event NonceCancelled(address indexed owner, uint256 nonce);
     event BidFilled(
         uint64 indexed batch,
         address indexed owner,
@@ -110,15 +156,23 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
     error DuplicateOwner(uint256 index);
     error PendingLoss();
 
-    constructor(IERC20 _usd3, IERC20 _usdc, uint16 _tickBps, uint16 _maxDiscountBps, address _sink, address admin)
-        EIP712("USD3RedemptionAuction", "1")
-    {
-        if (address(_usd3) == address(0) || address(_usdc) == address(0) || admin == address(0)) {
-            revert ZeroAddress();
-        }
+    constructor(
+        IERC20 _usd3,
+        IERC20 _usdc,
+        IPermit2 _permit2,
+        uint16 _tickBps,
+        uint16 _maxDiscountBps,
+        address _sink,
+        address admin
+    ) {
+        if (
+            address(_usd3) == address(0) || address(_usdc) == address(0) || address(_permit2) == address(0)
+                || admin == address(0)
+        ) revert ZeroAddress();
         if (_tickBps == 0 || _maxDiscountBps >= BPS || _maxDiscountBps % _tickBps != 0) revert InvalidConfig();
         usd3 = _usd3;
         usdc = _usdc;
+        permit2 = _permit2;
         tickBps = _tickBps;
         maxDiscountBps = _maxDiscountBps;
         _setSink(_sink);
@@ -129,14 +183,8 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
                                 HOLDERS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Invalidate a signed bid on-chain. Off-chain cancellation through 3Jane is the normal path; this is
-    /// the fallback that does not depend on 3Jane.
-    function cancelNonce(uint256 nonce) external {
-        nonceCancelled[msg.sender][nonce] = true;
-        emit NonceCancelled(msg.sender, nonce);
-    }
-
     /// @notice Withdraw USDC a settlement payout could not deliver, to any address.
+    /// @dev Holders cancel a signed bid through Permit2 (`invalidateUnorderedNonces`), not through this contract.
     function withdrawOwed(address to) external nonReentrant {
         if (to == address(0)) revert ZeroAddress();
         uint256 amount = owedUsdc[msg.sender];
@@ -187,7 +235,7 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
         for (uint256 i; i < bids.length; ++i) {
             if (fillShares[i] == 0) continue;
             Bid calldata b = bids[i].bid;
-            usd3.safeTransferFrom(b.owner, sink, fillShares[i]);
+            _pull(b, bids[i].signature, fillShares[i]);
             if (fillUsdc[i] > 0 && !usdc.trySafeTransfer(b.owner, fillUsdc[i])) {
                 owedUsdc[b.owner] += fillUsdc[i];
                 emit PayoutDeferred(b.owner, fillUsdc[i]);
@@ -210,11 +258,20 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
                                  VIEWS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice EIP-712 digest a holder signs for `bid`.
+    /// @notice The Permit2 EIP-712 digest a holder signs for `bid`, with this contract as the spender.
     function hashBid(Bid calldata bid) public view returns (bytes32) {
-        return _hashTypedDataV4(
-            keccak256(abi.encode(BID_TYPEHASH, bid.owner, bid.shares, bid.discountBps, bid.batch, bid.nonce))
+        bytes32 tokenPermissions = keccak256(abi.encode(TOKEN_PERMISSIONS_TYPEHASH, address(usd3), bid.shares));
+        bytes32 structHash = keccak256(
+            abi.encode(
+                PERMIT_WITNESS_TRANSFER_FROM_TYPEHASH,
+                tokenPermissions,
+                address(this),
+                bid.nonce,
+                bid.deadline,
+                _witness(bid)
+            )
         );
+        return keccak256(abi.encodePacked("\x19\x01", permit2.DOMAIN_SEPARATOR(), structHash));
     }
 
     /// @notice USDC paid for `shares` at `discountBps` below current NAV.
@@ -227,8 +284,9 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
     //////////////////////////////////////////////////////////////*/
 
     /// @dev Validates ordering and shape (reverting on settler error) and returns each bid's deliverable size.
-    /// Signature, cancellation and funding failures are the holder's doing, so they skip the bid instead of
-    /// reverting the batch.
+    /// Signature, expiry, nonce and funding failures are the holder's doing, so they skip the bid instead of
+    /// reverting the batch. The signature is checked here with the same EOA/ERC-1271 split Permit2 applies, so a
+    /// bid that reaches the transfer step does not revert it.
     function _eligibleShares(uint64 batch, SignedBid[] calldata bids) internal returns (uint256[] memory eligible) {
         eligible = new uint256[](bids.length);
         uint256 prevDiscount = type(uint256).max;
@@ -241,20 +299,24 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
             if (participated[batch][b.owner]) revert DuplicateOwner(i);
             participated[batch][b.owner] = true;
 
+            SkipReason reason;
+            bool skip = true;
             if (!SignatureChecker.isValidSignatureNow(b.owner, hashBid(b), bids[i].signature)) {
-                emit BidSkipped(batch, b.owner, b.nonce, SkipReason.BadSignature);
-                continue;
+                reason = SkipReason.BadSignature;
+            } else if (block.timestamp > b.deadline) {
+                reason = SkipReason.Expired;
+            } else if (_nonceUsed(b.owner, b.nonce)) {
+                reason = SkipReason.NonceUsed;
+            } else {
+                uint256 size = _min(b.shares, usd3.balanceOf(b.owner), usd3.allowance(b.owner, address(permit2)));
+                if (size == 0) {
+                    reason = SkipReason.Unfunded;
+                } else {
+                    eligible[i] = size;
+                    skip = false;
+                }
             }
-            if (nonceCancelled[b.owner][b.nonce]) {
-                emit BidSkipped(batch, b.owner, b.nonce, SkipReason.NonceCancelled);
-                continue;
-            }
-            uint256 size = _min(b.shares, usd3.balanceOf(b.owner), usd3.allowance(b.owner, address(this)));
-            if (size == 0) {
-                emit BidSkipped(batch, b.owner, b.nonce, SkipReason.Unfunded);
-                continue;
-            }
-            eligible[i] = size;
+            if (skip) emit BidSkipped(batch, b.owner, b.nonce, reason);
         }
     }
 
@@ -297,6 +359,31 @@ contract USD3RedemptionAuction is AccessControl, ReentrancyGuard, EIP712 {
             }
             start = end;
         }
+    }
+
+    /// @dev Moves `amount` USD3 from the bid's owner to `sink` under the owner's Permit2 signature.
+    function _pull(Bid calldata b, bytes calldata signature, uint256 amount) internal {
+        permit2.permitWitnessTransferFrom(
+            IPermit2.PermitTransferFrom({
+                permitted: IPermit2.TokenPermissions({token: address(usd3), amount: b.shares}),
+                nonce: b.nonce,
+                deadline: b.deadline
+            }),
+            IPermit2.SignatureTransferDetails({to: sink, requestedAmount: amount}),
+            b.owner,
+            _witness(b),
+            WITNESS_TYPE_STRING,
+            signature
+        );
+    }
+
+    function _witness(Bid calldata bid) internal pure returns (bytes32) {
+        return keccak256(abi.encode(BID_TYPEHASH, bid.discountBps, bid.batch));
+    }
+
+    /// @dev Permit2 unordered nonces: bit `nonce & 255` of word `nonce >> 8`.
+    function _nonceUsed(address owner, uint256 nonce) internal view returns (bool) {
+        return (permit2.nonceBitmap(owner, nonce >> 8) >> (nonce & 0xff)) & 1 == 1;
     }
 
     function _setSink(address _sink) internal {

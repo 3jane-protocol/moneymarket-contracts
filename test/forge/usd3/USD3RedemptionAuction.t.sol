@@ -2,7 +2,8 @@
 pragma solidity ^0.8.18;
 
 import {Setup} from "./utils/Setup.sol";
-import {USD3RedemptionAuction} from "../../../src/usd3/USD3RedemptionAuction.sol";
+import {USD3RedemptionAuction, IPermit2} from "../../../src/usd3/USD3RedemptionAuction.sol";
+import {Permit2Bytecode} from "./utils/Permit2Bytecode.sol";
 import {IERC20} from "../../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC1271} from "../../../lib/openzeppelin/contracts/interfaces/IERC1271.sol";
 import {ECDSA} from "../../../lib/openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -24,7 +25,13 @@ contract MockSmartWallet is IERC1271 {
     }
 }
 
+interface IPermit2Nonces {
+    function invalidateUnorderedNonces(uint256 wordPos, uint256 mask) external;
+}
+
 contract USD3RedemptionAuctionTest is Setup {
+    address internal constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
+
     USD3RedemptionAuction internal auction;
     IERC20 internal usd3;
 
@@ -48,7 +55,10 @@ contract USD3RedemptionAuctionTest is Setup {
         super.setUp();
         usd3 = IERC20(address(strategy));
 
-        auction = new USD3RedemptionAuction(usd3, IERC20(address(underlyingAsset)), 25, 1_000, sink, admin);
+        vm.etch(PERMIT2, Permit2Bytecode.RUNTIME);
+        auction = new USD3RedemptionAuction(
+            usd3, IERC20(address(underlyingAsset)), IPermit2(PERMIT2), 25, 1_000, sink, admin
+        );
         bytes32 settlerRole = auction.SETTLER_ROLE();
         vm.prank(admin);
         auction.grantRole(settlerRole, settler);
@@ -137,7 +147,7 @@ contract USD3RedemptionAuctionTest is Setup {
         bids[0] = _signed(alice, aliceKey, 2_000_000e6, 100, 1);
         vm.startPrank(alice);
         usd3.transfer(makeAddr("elsewhere"), SHARES - 1_500_000e6);
-        usd3.approve(address(auction), 1_200_000e6);
+        usd3.approve(PERMIT2, 1_200_000e6);
         vm.stopPrank();
 
         (, uint256 bought) = _settle(bids, 10_000_000e6);
@@ -150,19 +160,19 @@ contract USD3RedemptionAuctionTest is Setup {
                                SIGNATURES
     //////////////////////////////////////////////////////////////*/
 
-    function test_badSignatureAndCancelledNonceAreSkipped() public {
+    function test_badSignatureAndPermit2CancelledNonceAreSkipped() public {
         USD3RedemptionAuction.SignedBid[] memory bids = new USD3RedemptionAuction.SignedBid[](3);
         bids[0] = _signed(alice, bobKey, 1_000_000e6, 200, 1); // signed by the wrong key
         bids[1] = _signed(bob, bobKey, 1_000_000e6, 150, 7);
         bids[2] = _signed(charlie, charlieKey, 1_000_000e6, 100, 1);
         vm.prank(bob);
-        auction.cancelNonce(7);
+        IPermit2Nonces(PERMIT2).invalidateUnorderedNonces(0, 1 << 7);
 
         _commit();
         vm.expectEmit(true, true, false, true, address(auction));
         emit USD3RedemptionAuction.BidSkipped(batch, alice, 1, USD3RedemptionAuction.SkipReason.BadSignature);
         vm.expectEmit(true, true, false, true, address(auction));
-        emit USD3RedemptionAuction.BidSkipped(batch, bob, 7, USD3RedemptionAuction.SkipReason.NonceCancelled);
+        emit USD3RedemptionAuction.BidSkipped(batch, bob, 7, USD3RedemptionAuction.SkipReason.NonceUsed);
         _settleCommitted(bids, 10_000_000e6);
 
         assertEq(underlyingAsset.balanceOf(alice), 0);
@@ -175,7 +185,7 @@ contract USD3RedemptionAuctionTest is Setup {
         MockSmartWallet wallet = new MockSmartWallet(walletSigner);
         vm.prank(alice);
         usd3.transfer(address(wallet), 1_000_000e6);
-        wallet.approve(usd3, address(auction), type(uint256).max);
+        wallet.approve(usd3, PERMIT2, type(uint256).max);
 
         USD3RedemptionAuction.SignedBid[] memory bids = new USD3RedemptionAuction.SignedBid[](1);
         bids[0] = _signed(address(wallet), walletKey, 1_000_000e6, 50, 1);
@@ -205,6 +215,52 @@ contract USD3RedemptionAuctionTest is Setup {
         auction.withdrawOwed(recovery);
         assertEq(underlyingAsset.balanceOf(recovery), owed);
         assertEq(auction.owedUsdc(alice), 0);
+    }
+
+    function test_expiredBidIsSkipped() public {
+        USD3RedemptionAuction.SignedBid[] memory bids = new USD3RedemptionAuction.SignedBid[](1);
+        bids[0] = _signed(alice, aliceKey, 1_000_000e6, 100, 1);
+        bids[0].bid.deadline = batch - 1;
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, auction.hashBid(bids[0].bid));
+        bids[0].signature = abi.encodePacked(r, s, v);
+
+        _commit();
+        vm.expectEmit(true, true, false, true, address(auction));
+        emit USD3RedemptionAuction.BidSkipped(batch, alice, 1, USD3RedemptionAuction.SkipReason.Expired);
+        (, uint256 bought) = _settleCommitted(bids, 10_000_000e6);
+        assertEq(bought, 0);
+    }
+
+    function test_partlyFilledBidCannotBeReusedNextBatch() public {
+        // Alice's 2M bid fills half; her nonce is spent, so the same signature cannot sell the rest later.
+        USD3RedemptionAuction.SignedBid[] memory bids = new USD3RedemptionAuction.SignedBid[](1);
+        bids[0] = _signed(alice, aliceKey, 2_000_000e6, 100, 1);
+        (, uint256 bought) = _settle(bids, auction.quote(1_000_000e6, 100));
+        assertApproxEqAbs(bought, 1_000_000e6, 1);
+
+        batch += 7 days;
+        bids[0] = _signed(alice, aliceKey, 2_000_000e6, 100, 1);
+        _commit();
+        vm.expectEmit(true, true, false, true, address(auction));
+        emit USD3RedemptionAuction.BidSkipped(batch, alice, 1, USD3RedemptionAuction.SkipReason.NonceUsed);
+        (, bought) = _settleCommitted(bids, 10_000_000e6);
+        assertEq(bought, 0);
+    }
+
+    function test_bidSignedForAnotherSpenderIsSkipped() public {
+        // A signature over the same bid but a different spender (another auction) does not verify here.
+        USD3RedemptionAuction other = new USD3RedemptionAuction(
+            usd3, IERC20(address(underlyingAsset)), IPermit2(PERMIT2), 25, 1_000, sink, admin
+        );
+        USD3RedemptionAuction.SignedBid[] memory bids = new USD3RedemptionAuction.SignedBid[](1);
+        bids[0] = _signed(alice, aliceKey, 1_000_000e6, 100, 1);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, other.hashBid(bids[0].bid));
+        bids[0].signature = abi.encodePacked(r, s, v);
+
+        _commit();
+        vm.expectEmit(true, true, false, true, address(auction));
+        emit USD3RedemptionAuction.BidSkipped(batch, alice, 1, USD3RedemptionAuction.SkipReason.BadSignature);
+        _settleCommitted(bids, 10_000_000e6);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -310,7 +366,7 @@ contract USD3RedemptionAuctionTest is Setup {
         vm.startPrank(holder);
         underlyingAsset.approve(address(strategy), SHARES);
         strategy.deposit(SHARES, holder);
-        usd3.approve(address(auction), type(uint256).max);
+        usd3.approve(PERMIT2, type(uint256).max);
         // Leave the holder with no USDC so payouts are measured from zero.
         underlyingAsset.transfer(makeAddr("burn"), underlyingAsset.balanceOf(holder));
         vm.stopPrank();
@@ -330,7 +386,12 @@ contract USD3RedemptionAuctionTest is Setup {
         returns (USD3RedemptionAuction.SignedBid memory sb)
     {
         sb.bid = USD3RedemptionAuction.Bid({
-            owner: owner, shares: shares, discountBps: discountBps, batch: forBatch, nonce: nonce
+            owner: owner,
+            shares: shares,
+            discountBps: discountBps,
+            batch: forBatch,
+            nonce: nonce,
+            deadline: uint256(forBatch) + 7 days
         });
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, auction.hashBid(sb.bid));
         sb.signature = abi.encodePacked(r, s, v);
