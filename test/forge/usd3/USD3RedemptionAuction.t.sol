@@ -3,7 +3,7 @@ pragma solidity ^0.8.18;
 
 import {Setup} from "./utils/Setup.sol";
 import {USD3RedemptionAuction, IPermit2} from "../../../src/usd3/USD3RedemptionAuction.sol";
-import {Permit2Bytecode} from "./utils/Permit2Bytecode.sol";
+import {MockPermit2} from "./mocks/MockPermit2.sol";
 import {IERC20} from "../../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC1271} from "../../../lib/openzeppelin/contracts/interfaces/IERC1271.sol";
 import {ECDSA} from "../../../lib/openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -30,7 +30,7 @@ interface IPermit2Nonces {
 }
 
 contract USD3RedemptionAuctionTest is Setup {
-    address internal constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
+    address internal PERMIT2;
 
     USD3RedemptionAuction internal auction;
     IERC20 internal usd3;
@@ -55,7 +55,7 @@ contract USD3RedemptionAuctionTest is Setup {
         super.setUp();
         usd3 = IERC20(address(strategy));
 
-        vm.etch(PERMIT2, Permit2Bytecode.RUNTIME);
+        PERMIT2 = address(new MockPermit2());
         auction = new USD3RedemptionAuction(
             usd3, IERC20(address(underlyingAsset)), IPermit2(PERMIT2), 25, 1_000, sink, admin
         );
