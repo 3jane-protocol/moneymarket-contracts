@@ -44,8 +44,6 @@ interface IMorphoBlueMarket {
 
     function setAuthorizationWithSig(Authorization calldata authorization, Signature calldata signature) external;
 
-    function isAuthorized(address authorizer, address authorized) external view returns (bool);
-
     function position(bytes32 id, address user)
         external
         view
