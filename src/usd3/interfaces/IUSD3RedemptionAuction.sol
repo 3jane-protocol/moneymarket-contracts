@@ -10,16 +10,17 @@ pragma solidity >=0.8.22 <0.9.0;
 /// on-chain until the settler sweeps the round: it submits the fills it allocated off-chain, the week's repayment is
 /// applied to the origination account's MorphoCredit debt, the shares are redeemed from USD3 in the same transaction
 /// and burned, each seller is paid NAV less their own discount, and the difference goes back to USD3.
-/// @dev Bids are not binding: a holder who moves their USD3, revokes the allowance or cancels the nonce drops out, and
-/// the settler leaves them out of the sweep. Allocation (deepest discount first, pro-rata at the margin) is computed
-/// off-chain; the round's book is committed by `bookRoot` and published so it can be checked.
+/// @dev Bids are not binding and last one round: a holder who moves their USD3, revokes the allowance or spends the
+/// signed permit's or authorization's nonce drops out, and the settler leaves them out of the sweep. Allocation
+/// (deepest discount first, pro-rata at the margin) is computed off-chain; the round's book is committed by `bookRoot`
+/// and published so it can be checked.
 interface IUSD3RedemptionAuction {
     /// @notice A holder's signed offer for one round.
     /// @param owner The holder, who signs the bid.
     /// @param shares Most USD3 shares the holder will sell.
     /// @param discountBps Discount to NAV the holder accepts, in basis points.
     /// @param round The round (its cutoff timestamp) the bid is for.
-    /// @param nonce Holder-chosen; used once, and `cancelNonce` invalidates it.
+    /// @param nonce Holder-chosen; a bid fills at most once.
     /// @param source Zero for USD3 in the holder's wallet, otherwise the allowlisted source that delivers it.
     struct Bid {
         address owner;
@@ -47,7 +48,6 @@ interface IUSD3RedemptionAuction {
     event SettlerSet(address indexed settler);
     event BorrowerSet(address indexed borrower);
     event SourceSet(address indexed source, bool allowed);
-    event NonceCancelled(address indexed owner, uint256 nonce);
     event BidFilled(
         uint64 indexed round,
         address indexed owner,
@@ -82,9 +82,6 @@ interface IUSD3RedemptionAuction {
     error UnknownSource(uint256 index);
     /// @notice A redemption source delivered a different number of shares than its fill.
     error ShortDelivery(address source);
-
-    /// @notice Invalidate one of the caller's signed bids.
-    function cancelNonce(uint256 nonce) external;
 
     /// @notice Redeem `fills` for `round`, funded by this week's repayment cash pulled from the settler.
     /// @dev Pulls the NAV of the shares redeemed (the repayment) plus the payouts for source fills, which come back to

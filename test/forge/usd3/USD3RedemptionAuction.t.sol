@@ -178,13 +178,15 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         auction.sweep(round, bytes32(0), _one(deep));
     }
 
-    function test_cancelledNonceCannotBeSwept() public {
+    function test_spentPermitNonceDropsTheBid() public {
         IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_000e6);
-        vm.prank(alice);
-        auction.cancelNonce(1);
+        // Alice cancels on her own: any other USD3 permit spends the nonce the held permit was signed against.
+        bytes memory other = _signPermit(aliceKey, alice, 1);
+        (uint256 deadline, uint8 v, bytes32 r, bytes32 s) = abi.decode(other, (uint256, uint8, bytes32, bytes32));
+        IERC20Permit(address(usd3)).permit(alice, address(auction), 1, deadline, v, r, s);
 
         vm.prank(settler);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.NonceUsed.selector, 0));
+        vm.expectRevert();
         auction.sweep(round, bytes32(0), _one(f));
     }
 

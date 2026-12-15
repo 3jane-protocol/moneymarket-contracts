@@ -77,12 +77,6 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function cancelNonce(uint256 nonce) external {
-        _storage().nonceUsed[msg.sender][nonce] = true;
-        emit NonceCancelled(msg.sender, nonce);
-    }
-
-    /// @inheritdoc IUSD3RedemptionAuction
     function sweep(uint64 round, bytes32 bookRoot, Fill[] calldata fills)
         external
         returns (uint256 sharesBurned, uint256 paidToSellers)
