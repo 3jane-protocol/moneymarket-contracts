@@ -10,7 +10,7 @@ import {IHelper} from "../interfaces/IHelper.sol";
 import {IMorphoCredit} from "../interfaces/IMorpho.sol";
 import {IUSD3} from "./interfaces/IUSD3.sol";
 import {IUSD3RedemptionAuction} from "./interfaces/IUSD3RedemptionAuction.sol";
-import {IUSD3MorphoLoopAdapter} from "./interfaces/IUSD3MorphoLoopAdapter.sol";
+import {IRedemptionSource} from "./interfaces/IRedemptionSource.sol";
 
 /// @title USD3RedemptionAuction
 /// @author 3Jane
@@ -22,8 +22,9 @@ import {IUSD3MorphoLoopAdapter} from "./interfaces/IUSD3MorphoLoopAdapter.sol";
 /// Book: settlement takes the full bidder list sorted by (discount descending, address ascending). The strict ordering
 /// rules out duplicates, and the list length must equal the active bidder count, so the settler cannot leave a bid
 /// out. A wallet bid's deliverable size is the lesser of its offered shares, the owner's USD3 balance and allowance to
-/// this contract; a Morpho bid's comes from the adapter. Both are read in the same transaction as the fill, and a bid
-/// with nothing deliverable is removed. Levels fill deepest discount first until the NAV of the shares taken reaches
+/// this contract; a source bid's comes from its allowlisted `IRedemptionSource`. Both are read in the same transaction
+/// as the fill, and a bid with nothing deliverable is removed. Levels fill deepest discount first until the NAV of the
+/// shares taken reaches
 /// the cap; the level the cap runs out in fills pro-rata by deliverable size.
 ///
 /// Cash: the round's repayment (the NAV of the shares taken) is pulled from the settler and applied to the borrower's
@@ -50,18 +51,19 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         mapping(address owner => Bid) bids;
         EnumerableSet.AddressSet bidders;
         mapping(address owner => uint256) owedUsdc;
-        address morphoAdapter;
+        EnumerableSet.AddressSet sources;
+        bool locked;
     }
 
     /// @dev A round's allocation, kept in memory to stay within the stack limit.
     struct Fills {
         uint16[] discounts;
-        bool[] fromMorpho;
+        address[] source;
         uint256[] shares;
         uint256[] usdc;
         uint256 sharesTotal;
         uint256 usdcTotal;
-        uint256 morphoUsdc;
+        uint256 sourceUsdc;
     }
 
     /// @dev keccak256(abi.encode(uint256(keccak256("3jane.storage.USD3RedemptionAuction")) - 1)) &
@@ -79,7 +81,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         _disableInitializers();
     }
 
-    /// @param owner_ Admin (the timelock): sets the settler, borrower and Morpho adapter, transfers ownership.
+    /// @param owner_ Admin (the timelock): sets the settler, borrower and redemption sources, transfers ownership.
     /// @param settler_ Account that settles rounds and supplies the repayment cash.
     /// @param borrower_ MorphoCredit borrower whose debt each round's repayment is applied to.
     /// @param tickBps_ Discount granularity; every bid's discount must be a multiple of it.
@@ -114,35 +116,38 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
     //////////////////////////////////////////////////////////////*/
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function placeBid(uint256 shares, uint16 discountBps) external {
-        _placeBid(_storage(), shares, discountBps, false);
-    }
-
-    /// @inheritdoc IUSD3RedemptionAuction
-    function placeMorphoBid(uint256 shares, uint16 discountBps) external {
-        AuctionStorage storage $ = _storage();
-        address adapter = $.morphoAdapter;
-        if (adapter == address(0)) revert MorphoBidsDisabled();
-        if (discountBps > IUSD3MorphoLoopAdapter(adapter).maxDiscountBps()) revert InvalidDiscount();
-        _placeBid($, shares, discountBps, true);
+    function placeBid(uint256 shares, uint16 discountBps, address source) external {
+        AuctionStorage storage $ = _lock();
+        if (shares < $.minBidShares) revert BidTooSmall();
+        if (discountBps > $.maxDiscountBps || discountBps % $.tickBps != 0) revert InvalidDiscount();
+        if (source != address(0)) {
+            if (!$.sources.contains(source)) revert UnknownSource();
+            if (discountBps > IRedemptionSource(source).maxDiscountBps()) revert InvalidDiscount();
+        }
+        $.bids[msg.sender] = Bid({shares: shares.toUint128(), discountBps: discountBps, source: source});
+        $.bidders.add(msg.sender);
+        emit BidPlaced(msg.sender, shares, discountBps, source);
+        _unlock($);
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
     function cancelBid() external {
-        AuctionStorage storage $ = _storage();
+        AuctionStorage storage $ = _lock();
         if (!$.bidders.contains(msg.sender)) revert NoBid();
         _removeBid($, msg.sender);
         emit BidCancelled(msg.sender);
+        _unlock($);
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
     function withdrawOwed(address to) external {
         if (to == address(0)) revert ZeroAddress();
-        AuctionStorage storage $ = _storage();
+        AuctionStorage storage $ = _lock();
         uint256 amount = $.owedUsdc[msg.sender];
         $.owedUsdc[msg.sender] = 0;
         USDC.safeTransfer(to, amount);
         emit OwedWithdrawn(msg.sender, to, amount);
+        _unlock($);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -154,13 +159,15 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         external
         returns (uint256 sharesBurned, uint256 paidToSellers)
     {
-        AuctionStorage storage $ = _storage();
+        AuctionStorage storage $ = _lock();
         if (msg.sender != $.settler) revert NotSettler();
         if (_pendingLoss()) revert PendingLoss();
         if (sortedBidders.length != $.bidders.length()) revert IncompleteBook();
         uint64 r = ++$.round;
-        address adapter = $.morphoAdapter;
-        if (adapter != address(0)) IUSD3MorphoLoopAdapter(adapter).accrueInterest();
+        uint256 sourceCount = $.sources.length();
+        for (uint256 i; i < sourceCount; ++i) {
+            IRedemptionSource($.sources.at(i)).prepare();
+        }
 
         Fills memory f = _readBook($, r, sortedBidders);
         _allocate(f, usdcCap);
@@ -168,30 +175,32 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         paidToSellers = f.usdcTotal;
         if (sharesBurned == 0) {
             emit RoundSettled(r, usdcCap, 0, 0, 0, 0);
+            _unlock($);
             return (0, 0);
         }
 
-        // The repayment equals the NAV of the shares redeemed; the Morpho payouts are fronted and refunded below.
+        // The repayment equals the NAV of the shares redeemed; source payouts are fronted and refunded below.
         uint256 repaid = IUSD3(address(USD3)).previewRedeem(sharesBurned);
-        USDC.safeTransferFrom(msg.sender, address(this), repaid + f.morphoUsdc);
+        USDC.safeTransferFrom(msg.sender, address(this), repaid + f.sourceUsdc);
 
         for (uint256 i; i < sortedBidders.length; ++i) {
-            if (f.shares[i] > 0) _collect($, adapter, sortedBidders[i], f.shares[i], f.usdc[i], f.fromMorpho[i]);
+            if (f.shares[i] > 0) _collect($, sortedBidders[i], f.shares[i], f.usdc[i], f.source[i]);
         }
 
         uint256 redeemed = _repayAndRedeem($.borrower, repaid, sharesBurned);
 
         for (uint256 i; i < sortedBidders.length; ++i) {
             if (f.shares[i] == 0) continue;
-            if (!f.fromMorpho[i]) _pay($, sortedBidders[i], f.usdc[i]);
+            if (f.source[i] == address(0)) _pay($, sortedBidders[i], f.usdc[i]);
             emit BidFilled(r, sortedBidders[i], f.discounts[i], f.shares[i], f.usdc[i]);
         }
 
-        if (f.morphoUsdc > 0) USDC.safeTransfer(msg.sender, f.morphoUsdc);
+        if (f.sourceUsdc > 0) USDC.safeTransfer(msg.sender, f.sourceUsdc);
         uint256 spread = redeemed - paidToSellers;
         if (spread > 0) USDC.safeTransfer(address(USD3), spread);
 
         emit RoundSettled(r, usdcCap, repaid, paidToSellers, sharesBurned, spread);
+        _unlock($);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -215,13 +224,12 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function setMorphoAdapter(address adapter) external {
+    function setSource(address source, bool allowed) external {
         AuctionStorage storage $ = _onlyOwner();
-        if (adapter != address(0) && IUSD3MorphoLoopAdapter(adapter).auction() != address(this)) {
-            revert InvalidAdapter();
-        }
-        $.morphoAdapter = adapter;
-        emit MorphoAdapterSet(adapter);
+        if (source == address(0)) revert ZeroAddress();
+        if (allowed) $.sources.add(source);
+        else $.sources.remove(source);
+        emit SourceSet(source, allowed);
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
@@ -256,8 +264,12 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         return _storage().borrower;
     }
 
-    function morphoAdapter() external view returns (address) {
-        return _storage().morphoAdapter;
+    function isSource(address source) external view returns (bool) {
+        return _storage().sources.contains(source);
+    }
+
+    function sources() external view returns (address[] memory) {
+        return _storage().sources.values();
     }
 
     function tickBps() external view returns (uint16) {
@@ -309,7 +321,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
     {
         uint256 n = sortedBidders.length;
         f.discounts = new uint16[](n);
-        f.fromMorpho = new bool[](n);
+        f.source = new address[](n);
         f.shares = new uint256[](n);
         f.usdc = new uint256[](n);
         uint256 prevDiscount = type(uint256).max;
@@ -323,7 +335,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
             prevDiscount = b.discountBps;
             prevBidder = bidder;
             f.discounts[i] = b.discountBps;
-            f.fromMorpho[i] = b.fromMorpho;
+            f.source[i] = b.source;
 
             uint256 size = _deliverable($, bidder, b);
             if (size == 0) {
@@ -362,7 +374,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
                 f.usdc[i] = quote(shares, discount);
                 f.sharesTotal += shares;
                 f.usdcTotal += f.usdc[i];
-                if (f.fromMorpho[i]) f.morphoUsdc += f.usdc[i];
+                if (f.source[i] != address(0)) f.sourceUsdc += f.usdc[i];
                 levelSpent += _nav(shares);
             }
             remaining = full ? remaining - levelSpent : 0;
@@ -370,27 +382,24 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         }
     }
 
-    /// @dev Reduces the bid and brings the shares into this contract: a wallet fill pulls them from the bidder; a
-    /// Morpho fill hands the bidder's payout to the adapter, which repays the bidder's debt, withdraws the collateral
-    /// here and pays the bidder the rest.
-    function _collect(
-        AuctionStorage storage $,
-        address adapter,
-        address bidder,
-        uint256 shares,
-        uint256 usdcOut,
-        bool fromMorpho
-    ) internal {
+    /// @dev Reduces the bid and brings the shares into this contract. A wallet fill pulls them from the bidder. A
+    /// source fill approves the bidder's payout to the source, has it deliver, and checks the shares arrived.
+    function _collect(AuctionStorage storage $, address bidder, uint256 shares, uint256 usdcOut, address source)
+        internal
+    {
         Bid storage b = $.bids[bidder];
         b.shares -= shares.toUint128();
         if (b.shares == 0) _removeBid($, bidder);
 
-        if (fromMorpho) {
-            USDC.forceApprove(adapter, usdcOut);
-            IUSD3MorphoLoopAdapter(adapter).unwind(bidder, shares, usdcOut, address(this));
-        } else {
+        if (source == address(0)) {
             USD3.safeTransferFrom(bidder, address(this), shares);
+            return;
         }
+        uint256 before = USD3.balanceOf(address(this));
+        USDC.forceApprove(source, usdcOut);
+        IRedemptionSource(source).deliver(bidder, shares, usdcOut);
+        USDC.forceApprove(source, 0);
+        if (USD3.balanceOf(address(this)) - before != shares) revert ShortDelivery(source);
     }
 
     /// @dev Applies `repaid` to the borrower's MorphoCredit debt through the protocol Helper, then redeems `shares`
@@ -411,26 +420,30 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         }
     }
 
-    function _placeBid(AuctionStorage storage $, uint256 shares, uint16 discountBps, bool fromMorpho) internal {
-        if (shares < $.minBidShares) revert BidTooSmall();
-        if (discountBps > $.maxDiscountBps || discountBps % $.tickBps != 0) revert InvalidDiscount();
-        $.bids[msg.sender] = Bid({shares: shares.toUint128(), discountBps: discountBps, fromMorpho: fromMorpho});
-        $.bidders.add(msg.sender);
-        emit BidPlaced(msg.sender, shares, discountBps, fromMorpho);
-    }
-
-    /// @dev Shares deliverable now: a wallet bid is bounded by balance and allowance to this contract; a Morpho bid by
-    /// what the adapter can unwind (zero when no adapter is set).
+    /// @dev Shares deliverable now: a wallet bid is bounded by balance and allowance to this contract; a source bid by
+    /// what its source reports (zero once the source is no longer allowlisted).
     function _deliverable(AuctionStorage storage $, address bidder, Bid memory b) internal view returns (uint256) {
-        if (!b.fromMorpho) return _min(b.shares, USD3.balanceOf(bidder), USD3.allowance(bidder, address(this)));
-        address adapter = $.morphoAdapter;
-        if (adapter == address(0)) return 0;
-        return IUSD3MorphoLoopAdapter(adapter).deliverable(bidder, b.shares, b.discountBps);
+        if (b.source == address(0)) {
+            return _min(b.shares, USD3.balanceOf(bidder), USD3.allowance(bidder, address(this)));
+        }
+        if (!$.sources.contains(b.source)) return 0;
+        return IRedemptionSource(b.source).deliverable(bidder, b.shares, b.discountBps);
     }
 
     function _removeBid(AuctionStorage storage $, address bidder) internal {
         delete $.bids[bidder];
         $.bidders.remove(bidder);
+    }
+
+    /// @dev Reentrancy lock for every entrypoint that changes the book or moves funds; sources are called mid-settle.
+    function _lock() internal returns (AuctionStorage storage $) {
+        $ = _storage();
+        if ($.locked) revert Reentrancy();
+        $.locked = true;
+    }
+
+    function _unlock(AuctionStorage storage $) internal {
+        $.locked = false;
     }
 
     function _onlyOwner() internal view returns (AuctionStorage storage $) {

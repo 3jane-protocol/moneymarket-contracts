@@ -104,7 +104,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
 
         adapter = new USD3MorphoLoopAdapter(MORPHO_BLUE, address(auction), _marketParams(), 825);
         vm.prank(admin);
-        auction.setMorphoAdapter(address(adapter));
+        auction.setSource(address(adapter), true);
     }
 
     function test_fork_marketParamsMatchLiveMarket() public requiresFork {
@@ -131,7 +131,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         morpho.supplyCollateral(p, HOLDING, looper, "");
         morpho.borrow(p, debt, 0, looper, looper);
         morpho.setAuthorization(address(adapter), true);
-        auction.placeMorphoBid(HOLDING, 200);
+        auction.placeBid(HOLDING, 200, address(adapter));
         vm.stopPrank();
 
         address[] memory book = new address[](1);
@@ -191,7 +191,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         deal(USD3_PROXY, holder, HOLDING, true);
         vm.startPrank(holder);
         usd3.approve(address(auction), HOLDING);
-        auction.placeBid(HOLDING, discountBps);
+        auction.placeBid(HOLDING, discountBps, address(0));
         vm.stopPrank();
     }
 

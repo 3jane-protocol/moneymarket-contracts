@@ -2,6 +2,7 @@
 pragma solidity ^0.8.18;
 
 import {RedemptionAuctionFixture} from "./utils/RedemptionAuctionFixture.sol";
+import {MockRedemptionSource} from "./mocks/MockRedemptionSource.sol";
 import {USD3RedemptionAuction} from "../../../src/usd3/USD3RedemptionAuction.sol";
 import {IUSD3RedemptionAuction} from "../../../src/usd3/interfaces/IUSD3RedemptionAuction.sol";
 import {IERC20} from "../../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -59,11 +60,11 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
     function test_placeReplaceAndCancelBid() public {
         vm.startPrank(alice);
-        auction.placeBid(1_000_000e6, 100);
+        auction.placeBid(1_000_000e6, 100, address(0));
         assertEq(auction.bidOf(alice).shares, 1_000_000e6);
         assertEq(auction.bidderCount(), 1);
 
-        auction.placeBid(2_000_000e6, 150);
+        auction.placeBid(2_000_000e6, 150, address(0));
         assertEq(auction.bidOf(alice).shares, 2_000_000e6, "replaces, not adds");
         assertEq(auction.bidOf(alice).discountBps, 150);
         assertEq(auction.bidderCount(), 1);
@@ -80,11 +81,11 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     function test_placeBidValidatesSizeAndDiscount() public {
         vm.startPrank(alice);
         vm.expectRevert(IUSD3RedemptionAuction.BidTooSmall.selector);
-        auction.placeBid(MIN_BID - 1, 100);
+        auction.placeBid(MIN_BID - 1, 100, address(0));
         vm.expectRevert(IUSD3RedemptionAuction.InvalidDiscount.selector);
-        auction.placeBid(MIN_BID, 110); // not a multiple of the 25 bps tick
+        auction.placeBid(MIN_BID, 110, address(0)); // not a multiple of the 25 bps tick
         vm.expectRevert(IUSD3RedemptionAuction.InvalidDiscount.selector);
-        auction.placeBid(MIN_BID, 1_025); // above the 10% max
+        auction.placeBid(MIN_BID, 1_025, address(0)); // above the 10% max
         vm.stopPrank();
     }
 
@@ -207,6 +208,85 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     }
 
     /*//////////////////////////////////////////////////////////////
+                           REDEMPTION SOURCES
+    //////////////////////////////////////////////////////////////*/
+
+    function _listedSource() internal returns (MockRedemptionSource source) {
+        source = new MockRedemptionSource(usd3, IERC20(address(underlyingAsset)), 500);
+        vm.prank(alice);
+        usd3.transfer(address(source), 1_000_000e6);
+        vm.prank(admin);
+        auction.setSource(address(source), true);
+    }
+
+    function test_sourceDeliversAndSellerIsPaidThroughIt() public {
+        MockRedemptionSource source = _listedSource();
+        vm.prank(charlie);
+        auction.placeBid(1_000_000e6, 200, address(source));
+        uint256 payout = auction.quote(1_000_000e6, 200);
+        uint256 repayment = strategy.previewRedeem(1_000_000e6);
+        uint256 supplyBefore = usd3.totalSupply();
+        uint256 charlieBefore = underlyingAsset.balanceOf(charlie);
+        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
+
+        (uint256 burned,) = _settle(10_000_000e6);
+
+        assertEq(source.prepareCalls(), 1, "sources are prepared once per settlement");
+        assertEq(burned, 1_000_000e6);
+        assertEq(usd3.totalSupply(), supplyBefore - burned, "delivered shares redeemed");
+        assertEq(underlyingAsset.balanceOf(charlie) - charlieBefore, payout, "payout reached the seller via the source");
+        assertEq(settlerBefore - underlyingAsset.balanceOf(settler), repayment, "fronted payout refunded");
+        assertEq(underlyingAsset.allowance(address(auction), address(source)), 0, "approval revoked");
+    }
+
+    function test_shortDeliveryRevertsSettlement() public {
+        MockRedemptionSource source = _listedSource();
+        source.setMode(MockRedemptionSource.Mode.Short);
+        vm.prank(charlie);
+        auction.placeBid(1_000_000e6, 200, address(source));
+
+        address[] memory list = _sortedBook();
+        vm.prank(settler);
+        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.ShortDelivery.selector, address(source)));
+        auction.settle(list, 10_000_000e6);
+    }
+
+    function test_sourceCannotReenterDuringSettlement() public {
+        MockRedemptionSource source = _listedSource();
+        source.setMode(MockRedemptionSource.Mode.Reenter);
+        vm.prank(charlie);
+        auction.placeBid(1_000_000e6, 200, address(source));
+
+        address[] memory list = _sortedBook();
+        vm.prank(settler);
+        vm.expectRevert(IUSD3RedemptionAuction.Reentrancy.selector);
+        auction.settle(list, 10_000_000e6);
+    }
+
+    function test_delistedSourceBidIsRemoved() public {
+        MockRedemptionSource source = _listedSource();
+        vm.prank(charlie);
+        auction.placeBid(1_000_000e6, 200, address(source));
+        vm.prank(admin);
+        auction.setSource(address(source), false);
+
+        vm.expectEmit(true, true, false, false, address(auction));
+        emit IUSD3RedemptionAuction.BidRemoved(1, charlie);
+        (uint256 burned,) = _settle(10_000_000e6);
+        assertEq(burned, 0);
+    }
+
+    function test_placeBidChecksSourceListingAndItsDiscountCap() public {
+        MockRedemptionSource source = _listedSource();
+        vm.startPrank(charlie);
+        vm.expectRevert(IUSD3RedemptionAuction.UnknownSource.selector);
+        auction.placeBid(1_000_000e6, 200, makeAddr("notListed"));
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidDiscount.selector);
+        auction.placeBid(1_000_000e6, 525, address(source)); // above the source's 5% cap
+        vm.stopPrank();
+    }
+
+    /*//////////////////////////////////////////////////////////////
                              BOOK CHECKS
     //////////////////////////////////////////////////////////////*/
 
@@ -295,6 +375,8 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.setBorrower(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
+        auction.setSource(alice, true);
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.setSettler(alice);
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);

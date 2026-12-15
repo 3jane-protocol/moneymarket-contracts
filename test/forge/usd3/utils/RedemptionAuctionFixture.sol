@@ -67,7 +67,7 @@ abstract contract RedemptionAuctionFixture is Setup {
 
     function _bid(address holder, uint256 shares, uint16 discountBps) internal {
         vm.prank(holder);
-        auction.placeBid(shares, discountBps);
+        auction.placeBid(shares, discountBps, address(0));
     }
 
     function _originationBorrowShares() internal view returns (uint256) {

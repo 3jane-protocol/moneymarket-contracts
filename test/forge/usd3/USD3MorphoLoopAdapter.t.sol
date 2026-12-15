@@ -34,7 +34,7 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         });
         adapter = new USD3MorphoLoopAdapter(address(morpho), address(auction), params, MAX_LOOP_DISCOUNT);
         vm.prank(admin);
-        auction.setMorphoAdapter(address(adapter));
+        auction.setSource(address(adapter), true);
 
         // Lender liquidity for the looper to borrow on Morpho Blue.
         address lender = makeAddr("lender");
@@ -102,7 +102,7 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
     function test_walletAndMorphoBidsSettleInOneBook() public {
         _fundHolder(holder, 1_000_000e6);
         vm.prank(holder);
-        auction.placeBid(1_000_000e6, 300);
+        auction.placeBid(1_000_000e6, 300, address(0));
         _morphoBid(looper, COLLATERAL, 100);
         uint256 supplyBefore = usd3.totalSupply();
 
@@ -142,34 +142,24 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
     function test_morphoBidRespectsAdapterDiscountCap() public {
         vm.prank(looper);
         vm.expectRevert(IUSD3RedemptionAuction.InvalidDiscount.selector);
-        auction.placeMorphoBid(COLLATERAL, 850);
+        auction.placeBid(COLLATERAL, 850, address(adapter));
 
         vm.prank(admin);
-        auction.setMorphoAdapter(address(0));
+        auction.setSource(address(adapter), false);
         vm.prank(looper);
-        vm.expectRevert(IUSD3RedemptionAuction.MorphoBidsDisabled.selector);
-        auction.placeMorphoBid(COLLATERAL, 200);
+        vm.expectRevert(IUSD3RedemptionAuction.UnknownSource.selector);
+        auction.placeBid(COLLATERAL, 200, address(adapter));
     }
 
-    function test_unwindOnlyFromAuctionAndNeverBelowFloor() public {
+    function test_deliverOnlyFromAuctionAndNeverBelowFloor() public {
         vm.expectRevert(IUSD3MorphoLoopAdapter.NotAuction.selector);
-        adapter.unwind(looper, COLLATERAL, type(uint256).max, address(auction));
+        adapter.deliver(looper, COLLATERAL, type(uint256).max);
 
         // Even the auction cannot pay less than NAV less the adapter's max discount.
         uint256 floor = auction.quote(COLLATERAL, MAX_LOOP_DISCOUNT);
         vm.prank(address(auction));
         vm.expectRevert(IUSD3MorphoLoopAdapter.PriceBelowFloor.selector);
-        adapter.unwind(looper, COLLATERAL, floor - 1, address(auction));
-    }
-
-    function test_adapterMustNameThisAuction() public {
-        address stub = makeAddr("otherAuctionStub");
-        vm.mockCall(stub, abi.encodeCall(IUSD3RedemptionAuction.usd3, ()), abi.encode(address(usd3)));
-        vm.mockCall(stub, abi.encodeCall(IUSD3RedemptionAuction.usdc, ()), abi.encode(address(underlyingAsset)));
-        USD3MorphoLoopAdapter other = new USD3MorphoLoopAdapter(address(morpho), stub, params, MAX_LOOP_DISCOUNT);
-        vm.prank(admin);
-        vm.expectRevert(IUSD3RedemptionAuction.InvalidAdapter.selector);
-        auction.setMorphoAdapter(address(other));
+        adapter.deliver(looper, COLLATERAL, floor - 1);
     }
 
     function test_constructorRejectsBadConfig() public {
@@ -200,6 +190,6 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
 
     function _morphoBid(address who, uint256 shares, uint16 discountBps) internal {
         vm.prank(who);
-        auction.placeMorphoBid(shares, discountBps);
+        auction.placeBid(shares, discountBps, address(adapter));
     }
 }

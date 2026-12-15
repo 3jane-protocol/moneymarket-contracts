@@ -9,6 +9,7 @@ import {SharesMathLib} from "../libraries/SharesMathLib.sol";
 import {IUSD3} from "./interfaces/IUSD3.sol";
 import {IMorphoBlueMarket} from "./interfaces/IMorphoBlueMarket.sol";
 import {IUSD3MorphoLoopAdapter} from "./interfaces/IUSD3MorphoLoopAdapter.sol";
+import {IRedemptionSource} from "./interfaces/IRedemptionSource.sol";
 import {IUSD3RedemptionAuction} from "./interfaces/IUSD3RedemptionAuction.sol";
 
 /// @title USD3MorphoLoopAdapter
@@ -19,7 +20,7 @@ import {IUSD3RedemptionAuction} from "./interfaces/IUSD3RedemptionAuction.sol";
 /// and withdrawals on their behalf; the code here only ever repays, then withdraws the sold collateral, and only for
 /// the configured market, so the authorization cannot be used to borrow.
 ///
-/// The auction is upgradeable, so the adapter does not rely on it for the sale price: `unwind` rejects any call that
+/// The auction is upgradeable, so the adapter does not rely on it for the sale price: `deliver` rejects any call that
 /// pays less than NAV less `maxDiscountBps` for the shares, and pays the proceeds to the debt and the holder itself.
 ///
 /// Health: Morpho Blue requires `collateral * price / 1e36 * lltv >= debt` after `withdrawCollateral`. Repaying the
@@ -48,7 +49,7 @@ contract USD3MorphoLoopAdapter is IUSD3MorphoLoopAdapter {
     mapping(address looper => uint256) internal _owedUsdc;
 
     /// @param morpho_ The canonical Morpho Blue singleton.
-    /// @param auction_ The redemption auction proxy; the only caller of `unwind`.
+    /// @param auction_ The redemption auction proxy; the only caller of `deliver`.
     /// @param params The market: USD3 collateral, USDC loan.
     /// @param maxDiscountBps_ Deepest discount accepted; must leave `maxDiscountBps_ + lltv` below 100%.
     constructor(
@@ -75,16 +76,16 @@ contract USD3MorphoLoopAdapter is IUSD3MorphoLoopAdapter {
         MAX_DISCOUNT_BPS = maxDiscountBps_;
     }
 
-    /// @inheritdoc IUSD3MorphoLoopAdapter
-    function accrueInterest() external {
+    /// @inheritdoc IRedemptionSource
+    /// @dev Accrues the market's interest so `deliverable` reads current debt.
+    function prepare() external {
         MORPHO.accrueInterest(marketParams());
     }
 
-    /// @inheritdoc IUSD3MorphoLoopAdapter
-    function unwind(address looper, uint256 shares, uint256 usdcIn, address usd3Receiver)
-        external
-        returns (uint256 debtRepaid)
-    {
+    /// @inheritdoc IRedemptionSource
+    /// @dev Repays `looper`'s debt from `usdcIn`, withdraws `shares` of their collateral to the auction and pays them
+    /// what is left of `usdcIn`.
+    function deliver(address looper, uint256 shares, uint256 usdcIn) external {
         if (msg.sender != AUCTION) revert NotAuction();
         if (usdcIn < _proceeds(shares, MAX_DISCOUNT_BPS)) revert PriceBelowFloor();
         USDC.safeTransferFrom(msg.sender, address(this), usdcIn);
@@ -94,6 +95,7 @@ contract USD3MorphoLoopAdapter is IUSD3MorphoLoopAdapter {
         (, uint128 borrowShares,) = MORPHO.position(MARKET_ID, looper);
         uint256 debt = _debt(borrowShares);
 
+        uint256 debtRepaid;
         if (debt > 0) {
             USDC.forceApprove(address(MORPHO), usdcIn);
             // Clear the whole debt by shares when the proceeds cover it, so no dust share is left behind.
@@ -103,7 +105,7 @@ contract USD3MorphoLoopAdapter is IUSD3MorphoLoopAdapter {
             USDC.forceApprove(address(MORPHO), 0);
         }
 
-        MORPHO.withdrawCollateral(params, shares, looper, usd3Receiver);
+        MORPHO.withdrawCollateral(params, shares, looper, msg.sender);
 
         uint256 rest = usdcIn - debtRepaid;
         if (rest > 0 && !USDC.trySafeTransfer(looper, rest)) {
@@ -126,7 +128,9 @@ contract USD3MorphoLoopAdapter is IUSD3MorphoLoopAdapter {
                                  VIEWS
     //////////////////////////////////////////////////////////////*/
 
-    /// @inheritdoc IUSD3MorphoLoopAdapter
+    /// @inheritdoc IRedemptionSource
+    /// @dev Zero unless the adapter is authorized, the discount is within `maxDiscountBps` and the position is healthy
+    /// both before and after the sale. Reads debt as of the market's last accrual (see `prepare`).
     function deliverable(address looper, uint256 shares, uint16 discountBps) external view returns (uint256) {
         if (discountBps > MAX_DISCOUNT_BPS || !MORPHO.isAuthorized(looper, address(this))) return 0;
         (, uint128 borrowShares, uint128 collateral) = MORPHO.position(MARKET_ID, looper);
