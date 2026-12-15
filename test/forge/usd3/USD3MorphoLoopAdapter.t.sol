@@ -105,6 +105,20 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         assertEq(usd3.totalSupply(), supplyBefore - 2_000_000e6, "both redeemed");
     }
 
+    function test_looperBidFillsAcrossSweeps() public {
+        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL / 2, true);
+        _sweep(_one(f));
+        // Second sweep resubmits the same signed authorization; it is already applied, so Morpho rejects it and the
+        // adapter carries on with the authorization in place.
+        vm.roll(block.number + 5);
+        _sweep(_one(f));
+
+        assertEq(morpho.borrowAssets(params, looper), 0, "debt repaid across two sweeps");
+        (,, uint128 collateral) = morpho.position(adapter.marketId(), looper);
+        assertEq(collateral, 0);
+        assertEq(auction.filledShares(looper, 1), COLLATERAL);
+    }
+
     function test_priorOnChainAuthorizationNeedsNoSignature() public {
         vm.prank(looper);
         morpho.setAuthorization(address(adapter), true);

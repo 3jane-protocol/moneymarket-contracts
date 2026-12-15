@@ -20,7 +20,7 @@ interface IUSD3RedemptionAuction {
     /// @param shares Most USD3 shares the holder will sell.
     /// @param discountBps Discount to NAV the holder accepts, in basis points.
     /// @param round The round (its cutoff timestamp) the bid is for.
-    /// @param nonce Holder-chosen; a bid fills at most once.
+    /// @param nonce Holder-chosen; identifies the bid so its fills can be totalled.
     /// @param source Zero for USD3 in the holder's wallet, otherwise the allowlisted source that delivers it.
     struct Bid {
         address owner;
@@ -35,7 +35,8 @@ interface IUSD3RedemptionAuction {
     /// @param signature The owner's EIP-712 signature over `bid`.
     /// @param auth For a wallet bid, the owner's USD3 permit for `bid.shares` as `abi.encode(deadline, v, r, s)`, or
     /// empty to rely on an existing allowance. For a source bid, passed to the source.
-    /// @param shares Shares to redeem from this bid, at most `bid.shares`.
+    /// @param shares Shares to redeem from this bid in this sweep. A bid may be filled across several sweeps of its
+    /// round, up to `bid.shares` in total.
     struct Fill {
         Bid bid;
         bytes signature;
@@ -76,7 +77,6 @@ interface IUSD3RedemptionAuction {
     error RoundNotClosed();
     error WrongRound(uint256 index);
     error BadSignature(uint256 index);
-    error NonceUsed(uint256 index);
     error InvalidDiscount(uint256 index);
     error InvalidFill(uint256 index);
     error UnknownSource(uint256 index);
@@ -85,7 +85,8 @@ interface IUSD3RedemptionAuction {
 
     /// @notice Redeem `fills` for `round`, funded by this week's repayment cash pulled from the settler.
     /// @dev Pulls the NAV of the shares redeemed (the repayment) plus the payouts for source fills, which come back to
-    /// the settler in the same transaction. Any fill that cannot execute reverts the sweep.
+    /// the settler in the same transaction. Any fill that cannot execute reverts the sweep. A round can be swept in as
+    /// many calls as needed, across blocks; each call settles on its own, and a bid's fills are totalled across them.
     /// @return sharesBurned USD3 shares redeemed and burned.
     /// @return paidToSellers USDC paid to sellers.
     function sweep(uint64 round, bytes32 bookRoot, Fill[] calldata fills)
@@ -108,6 +109,7 @@ interface IUSD3RedemptionAuction {
     function settler() external view returns (address);
     function borrower() external view returns (address);
     function maxDiscountBps() external view returns (uint16);
-    function nonceUsed(address owner, uint256 nonce) external view returns (bool);
+    /// @notice Shares filled so far against the bid `(owner, nonce)`.
+    function filledShares(address owner, uint256 nonce) external view returns (uint256);
     function isSource(address source) external view returns (bool);
 }

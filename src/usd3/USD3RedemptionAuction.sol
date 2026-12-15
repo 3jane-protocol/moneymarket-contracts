@@ -39,7 +39,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         address settler;
         address borrower;
         uint16 maxDiscountBps;
-        mapping(address owner => mapping(uint256 nonce => bool)) nonceUsed;
+        mapping(address owner => mapping(uint256 nonce => uint256)) filled;
         mapping(address source => bool) isSource;
     }
 
@@ -191,8 +191,8 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         return _storage().maxDiscountBps;
     }
 
-    function nonceUsed(address owner_, uint256 nonce) external view returns (bool) {
-        return _storage().nonceUsed[owner_][nonce];
+    function filledShares(address owner_, uint256 nonce) external view returns (uint256) {
+        return _storage().filled[owner_][nonce];
     }
 
     function isSource(address source) external view returns (bool) {
@@ -203,15 +203,16 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
                                 INTERNAL
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Validates fill `i` against its signed bid, consumes the bid's nonce and returns the seller's payout.
+    /// @dev Validates fill `i` against its signed bid, adds it to the bid's filled total (which may never exceed the
+    /// signed size, so a bid can be filled across several sweeps but never beyond it) and returns the seller's payout.
     function _check(AuctionStorage storage $, uint64 round, Fill calldata f, uint256 i) internal returns (uint256) {
         Bid calldata b = f.bid;
         if (b.round != round) revert WrongRound(i);
         if (ECDSA.recover(hashBid(b), f.signature) != b.owner) revert BadSignature(i);
-        if ($.nonceUsed[b.owner][b.nonce]) revert NonceUsed(i);
-        $.nonceUsed[b.owner][b.nonce] = true;
         if (b.discountBps > $.maxDiscountBps) revert InvalidDiscount(i);
-        if (f.shares == 0 || f.shares > b.shares) revert InvalidFill(i);
+        uint256 filledAfter = $.filled[b.owner][b.nonce] + f.shares;
+        if (f.shares == 0 || filledAfter > b.shares) revert InvalidFill(i);
+        $.filled[b.owner][b.nonce] = filledAfter;
         if (b.source != address(0) && !$.isSource[b.source]) revert UnknownSource(i);
         return quote(f.shares, b.discountBps);
     }

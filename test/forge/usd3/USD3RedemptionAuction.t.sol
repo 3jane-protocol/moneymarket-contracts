@@ -79,17 +79,35 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         assertLt(_originationBorrowShares(), debtSharesBefore, "repayment applied to the origination debt");
         assertEq(underlyingAsset.balanceOf(address(auction)), 0, "auction keeps nothing");
         assertApproxEqAbs(strategy.nav() - strategy.totalAssets(), repayment - payout, 2, "spread returned to USD3");
-        assertTrue(auction.nonceUsed(alice, 1), "bid consumed");
+        assertEq(auction.filledShares(alice, 1), 1_000_000e6, "fill recorded against the bid");
     }
 
-    function test_partialFillConsumesTheBid() public {
+    function test_bidFillsAcrossSweepsUpToItsSignedSize() public {
+        // First sweep submits the permit and fills 400k; later sweeps use the allowance left over.
         IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 400_000e6);
         _sweep(_one(f));
-        assertEq(usd3.balanceOf(alice), SHARES - 400_000e6);
+        assertEq(auction.filledShares(alice, 1), 400_000e6);
 
+        vm.roll(block.number + 5);
+        f.shares = 600_000e6;
+        _sweep(_one(f));
+        assertEq(auction.filledShares(alice, 1), 1_000_000e6);
+        assertEq(usd3.balanceOf(alice), SHARES - 1_000_000e6, "filled in two sweeps");
+        assertEq(underlyingAsset.balanceOf(alice), auction.quote(1_000_000e6, 200), "paid for the whole bid");
+
+        f.shares = 1;
         vm.prank(settler);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.NonceUsed.selector, 0));
+        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 0));
         auction.sweep(round, bytes32(0), _one(f));
+    }
+
+    function test_sameBidTwiceInOneSweepCannotExceedItsSize() public {
+        IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](2);
+        fills[0] = _walletFill(alice, aliceKey, 1_000_000e6, 200, 600_000e6);
+        fills[1] = fills[0];
+        vm.prank(settler);
+        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 1));
+        auction.sweep(round, bytes32(0), fills);
     }
 
     function test_multipleSellersAtTheirOwnDiscounts() public {
