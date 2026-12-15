@@ -12,16 +12,19 @@ interface IUSD3RedemptionAuction {
     /// @notice A holder's standing offer. One per holder; placing again replaces it.
     /// @param shares USD3 shares still offered.
     /// @param discountBps Discount to NAV the holder accepts, in basis points.
+    /// @param fromMorpho Shares come from the holder's collateral in the Morpho adapter's market, not their wallet.
     struct Bid {
         uint128 shares;
         uint16 discountBps;
+        bool fromMorpho;
     }
 
     event AuctionInitialized(address indexed owner, address indexed settler, address indexed sink);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event SettlerSet(address indexed settler);
     event SinkSet(address indexed sink);
-    event BidPlaced(address indexed owner, uint256 shares, uint16 discountBps);
+    event MorphoAdapterSet(address indexed adapter);
+    event BidPlaced(address indexed owner, uint256 shares, uint16 discountBps, bool fromMorpho);
     event BidCancelled(address indexed owner);
     /// @notice A bid had nothing deliverable (no balance or allowance) at settlement and was removed.
     event BidRemoved(uint64 indexed round, address indexed owner);
@@ -39,6 +42,8 @@ interface IUSD3RedemptionAuction {
     error BidTooSmall();
     error InvalidDiscount();
     error NoBid();
+    error MorphoBidsDisabled();
+    error InvalidAdapter();
     error PendingLoss();
     /// @notice `settle` must list every active bidder exactly once.
     error IncompleteBook();
@@ -52,6 +57,11 @@ interface IUSD3RedemptionAuction {
 
     /// @notice Post or replace the caller's bid. The caller must also approve this contract for `shares` USD3.
     function placeBid(uint256 shares, uint16 discountBps) external;
+
+    /// @notice Post or replace the caller's bid to sell USD3 that is collateral in the Morpho adapter's market. The
+    /// caller must authorize the adapter on Morpho Blue. Each fill repays the caller's debt from the proceeds before
+    /// the collateral is withdrawn; the discount is capped at the adapter's `maxDiscountBps`.
+    function placeMorphoBid(uint256 shares, uint16 discountBps) external;
 
     /// @notice Withdraw the caller's bid.
     function cancelBid() external;
@@ -75,6 +85,8 @@ interface IUSD3RedemptionAuction {
 
     function setSettler(address settler) external;
     function setSink(address sink) external;
+    /// @notice Set the Morpho adapter, or zero to stop Morpho bids filling. The adapter must name this auction.
+    function setMorphoAdapter(address adapter) external;
     function transferOwnership(address newOwner) external;
 
     /*//////////////////////////////////////////////////////////////
@@ -86,6 +98,7 @@ interface IUSD3RedemptionAuction {
     function owner() external view returns (address);
     function settler() external view returns (address);
     function sink() external view returns (address);
+    function morphoAdapter() external view returns (address);
     function tickBps() external view returns (uint16);
     function maxDiscountBps() external view returns (uint16);
     function minBidShares() external view returns (uint128);
