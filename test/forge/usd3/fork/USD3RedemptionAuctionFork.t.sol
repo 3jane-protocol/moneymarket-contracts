@@ -226,7 +226,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](1);
         fills[0] = f;
         vm.prank(settler);
-        auction.sweep(round, keccak256("book"), fills);
+        auction.sweep(round, fills);
     }
 
     function _originationBorrowShares() internal view returns (uint256 shares) {

@@ -134,7 +134,7 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL, false);
         vm.prank(settler);
         vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
     }
 
     function test_authorizationForAnotherAddressIsIgnored() public {
@@ -142,7 +142,7 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         f.auth = _signMorphoAuth(looperKey, looper, makeAddr("someoneElse"));
         vm.prank(settler);
         vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
         assertFalse(morpho.isAuthorized(looper, makeAddr("someoneElse")), "not submitted");
     }
 
@@ -152,7 +152,7 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL / 10, true);
         vm.prank(settler);
         vm.expectRevert(MockMorphoBlue.Unhealthy.selector);
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
     }
 
     function test_deliverOnlyFromAuctionAndNeverBelowFloor() public {

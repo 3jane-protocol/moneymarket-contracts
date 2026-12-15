@@ -12,8 +12,9 @@ pragma solidity >=0.8.22 <0.9.0;
 /// and burned, each seller is paid NAV less their own discount, and the difference goes back to USD3.
 /// @dev Bids are not binding and last one round: a holder who moves their USD3, revokes the allowance or spends the
 /// signed permit's or authorization's nonce drops out, and the settler leaves them out of the sweep. Allocation
-/// (deepest discount first, pro-rata at the margin) is computed off-chain; the round's book is committed by `bookRoot`
-/// and published so it can be checked.
+/// (deepest discount first, pro-rata at the margin) is computed off-chain, and the round's book is published so it can
+/// be checked against each holder's signed bid. A holder places at most one wallet bid per round: a later permit
+/// replaces the allowance an earlier bid's remaining fills would draw on.
 interface IUSD3RedemptionAuction {
     /// @notice A holder's signed offer for one round.
     /// @param owner The holder, who signs the bid.
@@ -57,16 +58,10 @@ interface IUSD3RedemptionAuction {
         uint256 sharesRedeemed,
         uint256 usdcPaid
     );
-    /// @param bookRoot Merkle root of every bid 3Jane received for the round.
     /// @param repaid Repayment applied to the borrower's debt, equal to the NAV of the shares redeemed.
     /// @param returnedToUsd3 The discount, sent back to USD3.
     event Swept(
-        uint64 indexed round,
-        bytes32 bookRoot,
-        uint256 repaid,
-        uint256 paidToSellers,
-        uint256 sharesBurned,
-        uint256 returnedToUsd3
+        uint64 indexed round, uint256 repaid, uint256 paidToSellers, uint256 sharesBurned, uint256 returnedToUsd3
     );
 
     error ZeroAddress();
@@ -89,9 +84,7 @@ interface IUSD3RedemptionAuction {
     /// many calls as needed, across blocks; each call settles on its own, and a bid's fills are totalled across them.
     /// @return sharesBurned USD3 shares redeemed and burned.
     /// @return paidToSellers USDC paid to sellers.
-    function sweep(uint64 round, bytes32 bookRoot, Fill[] calldata fills)
-        external
-        returns (uint256 sharesBurned, uint256 paidToSellers);
+    function sweep(uint64 round, Fill[] calldata fills) external returns (uint256 sharesBurned, uint256 paidToSellers);
 
     function setSettler(address settler) external;
     /// @notice The MorphoCredit borrower whose debt each sweep's repayment is applied to (the origination account).

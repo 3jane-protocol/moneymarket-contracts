@@ -115,7 +115,7 @@ abstract contract RedemptionAuctionFixture is Setup {
 
     function _sweep(IUSD3RedemptionAuction.Fill[] memory fills) internal returns (uint256 burned, uint256 paid) {
         vm.prank(settler);
-        (burned, paid) = auction.sweep(round, keccak256("book"), fills);
+        (burned, paid) = auction.sweep(round, fills);
     }
 
     function _one(IUSD3RedemptionAuction.Fill memory f)

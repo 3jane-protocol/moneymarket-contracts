@@ -77,10 +77,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function sweep(uint64 round, bytes32 bookRoot, Fill[] calldata fills)
-        external
-        returns (uint256 sharesBurned, uint256 paidToSellers)
-    {
+    function sweep(uint64 round, Fill[] calldata fills) external returns (uint256 sharesBurned, uint256 paidToSellers) {
         AuctionStorage storage $ = _storage();
         if (msg.sender != $.settler) revert NotSettler();
         if (round > block.timestamp) revert RoundNotClosed();
@@ -112,7 +109,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         uint256 spread = redeemed - paidToSellers;
         if (spread > 0) USDC.safeTransfer(address(USD3), spread);
 
-        emit Swept(round, bookRoot, repaid, paidToSellers, sharesBurned, spread);
+        emit Swept(round, repaid, paidToSellers, sharesBurned, spread);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -233,8 +230,8 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         if (USD3.balanceOf(address(this)) - before != f.shares) revert ShortDelivery(b.source);
     }
 
-    /// @dev Submits the owner's USD3 permit. A failure (for example someone submitted it first) is ignored; the
-    /// transfer that follows needs the allowance either way.
+    /// @dev Submits the owner's USD3 permit. A failure (for example someone submitted this permit first) is ignored;
+    /// the transfer that follows needs the allowance either way.
     function _permit(address owner_, uint256 value, bytes calldata auth) internal {
         (uint256 deadline, uint8 v, bytes32 r, bytes32 s) = abi.decode(auth, (uint256, uint8, bytes32, bytes32));
         try IERC20Permit(address(USD3)).permit(owner_, address(this), value, deadline, v, r, s) {} catch {}

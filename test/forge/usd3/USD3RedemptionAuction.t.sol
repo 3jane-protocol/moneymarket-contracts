@@ -98,7 +98,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         f.shares = 1;
         vm.prank(settler);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 0));
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
     }
 
     function test_sameBidTwiceInOneSweepCannotExceedItsSize() public {
@@ -107,7 +107,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         fills[1] = fills[0];
         vm.prank(settler);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 1));
-        auction.sweep(round, bytes32(0), fills);
+        auction.sweep(round, fills);
     }
 
     function test_multipleSellersAtTheirOwnDiscounts() public {
@@ -149,7 +149,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
         vm.prank(settler);
         vm.expectRevert();
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
     }
 
     function test_spreadRaisesPriceForHoldersWhoStay() public {
@@ -173,27 +173,27 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         IUSD3RedemptionAuction.Fill memory bad = f;
         bad.signature = _signBid(bobKey, f.bid);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.BadSignature.selector, 0));
-        auction.sweep(round, bytes32(0), _one(bad));
+        auction.sweep(round, _one(bad));
 
         bad = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_001e6);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 0));
-        auction.sweep(round, bytes32(0), _one(bad));
+        auction.sweep(round, _one(bad));
 
         bad = _walletFill(alice, aliceKey, 1_000_000e6, 200, 0);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 0));
-        auction.sweep(round, bytes32(0), _one(bad));
+        auction.sweep(round, _one(bad));
 
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.WrongRound.selector, 0));
-        auction.sweep(round - 1, bytes32(0), _one(f));
+        auction.sweep(round - 1, _one(f));
 
         vm.expectRevert(IUSD3RedemptionAuction.RoundNotClosed.selector);
-        auction.sweep(uint64(block.timestamp + 1), bytes32(0), _one(f));
+        auction.sweep(uint64(block.timestamp + 1), _one(f));
         vm.stopPrank();
 
         IUSD3RedemptionAuction.Fill memory deep = _walletFill(alice, aliceKey, 1_000_000e6, MAX_DISCOUNT + 25, 1e6);
         vm.prank(settler);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidDiscount.selector, 0));
-        auction.sweep(round, bytes32(0), _one(deep));
+        auction.sweep(round, _one(deep));
     }
 
     function test_spentPermitNonceDropsTheBid() public {
@@ -205,7 +205,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
         vm.prank(settler);
         vm.expectRevert();
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -247,7 +247,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
         vm.prank(settler);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.ShortDelivery.selector, address(source)));
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
     }
 
     function test_unlistedSourceIsRejected() public {
@@ -256,7 +256,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
         vm.prank(settler);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.UnknownSource.selector, 0));
-        auction.sweep(round, bytes32(0), _one(f));
+        auction.sweep(round, _one(f));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -267,12 +267,12 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         vm.mockCall(address(strategy), abi.encodeWithSignature("nav()"), abi.encode(uint256(0)));
         vm.prank(settler);
         vm.expectRevert(IUSD3RedemptionAuction.PendingLoss.selector);
-        auction.sweep(round, bytes32(0), new IUSD3RedemptionAuction.Fill[](0));
+        auction.sweep(round, new IUSD3RedemptionAuction.Fill[](0));
     }
 
     function test_accessControl() public {
         vm.expectRevert(IUSD3RedemptionAuction.NotSettler.selector);
-        auction.sweep(round, bytes32(0), new IUSD3RedemptionAuction.Fill[](0));
+        auction.sweep(round, new IUSD3RedemptionAuction.Fill[](0));
 
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.setBorrower(alice);
