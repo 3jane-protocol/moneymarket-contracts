@@ -8,7 +8,7 @@ import {IMorphoBlueMarket} from "./IMorphoBlueMarket.sol";
 /// @custom:contact support@3jane.xyz
 /// @notice Lets holders whose USD3 is collateral in one Morpho Blue market (USD3 collateral, USDC loan) sell into the
 /// redemption auction. For each fill it repays the holder's debt with the sale proceeds, withdraws the sold USD3
-/// collateral to the auction's sink and pays any remaining USDC to the holder.
+/// collateral to the auction, which redeems it, and pays any remaining USDC to the holder.
 /// @dev Holders authorize this adapter on Morpho Blue (`setAuthorization`), not the auction: the adapter is
 /// non-upgradeable and only ever repays first, then withdraws collateral, at no less than NAV less `maxDiscountBps`.
 interface IUSD3MorphoLoopAdapter {

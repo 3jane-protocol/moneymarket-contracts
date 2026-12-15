@@ -1,47 +1,25 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.18;
 
-import {Setup} from "./utils/Setup.sol";
+import {RedemptionAuctionFixture} from "./utils/RedemptionAuctionFixture.sol";
 import {USD3RedemptionAuction} from "../../../src/usd3/USD3RedemptionAuction.sol";
 import {IUSD3RedemptionAuction} from "../../../src/usd3/interfaces/IUSD3RedemptionAuction.sol";
 import {IERC20} from "../../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Initializable} from "../../../lib/openzeppelin/contracts/proxy/utils/Initializable.sol";
-import {
-    TransparentUpgradeableProxy
-} from "../../../lib/openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 
-contract USD3RedemptionAuctionTest is Setup {
-    IUSD3RedemptionAuction internal auction;
-    IERC20 internal usd3;
-
-    address internal admin = makeAddr("admin");
-    address internal settler = makeAddr("settler");
-    address internal sink = makeAddr("sink");
-
+contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
     address internal charlie = makeAddr("charlie");
     address internal dave = makeAddr("dave");
 
-    uint256 internal constant SHARES = 4_000_000e6;
-    uint128 internal constant MIN_BID = 1_000e6;
-
     function setUp() public override {
         super.setUp();
-        usd3 = IERC20(address(strategy));
-
-        USD3RedemptionAuction implementation = new USD3RedemptionAuction(address(usd3), address(underlyingAsset));
-        bytes memory init = abi.encodeCall(USD3RedemptionAuction.initialize, (admin, settler, sink, 25, 1_000, MIN_BID));
-        auction = IUSD3RedemptionAuction(address(new TransparentUpgradeableProxy(address(implementation), admin, init)));
-
-        _fundHolder(alice);
-        _fundHolder(bob);
-        _fundHolder(charlie);
-        _fundHolder(dave);
-
-        deal(address(underlyingAsset), settler, 100_000_000e6);
-        vm.prank(settler);
-        underlyingAsset.approve(address(auction), type(uint256).max);
+        _fundHolder(alice, SHARES);
+        _fundHolder(bob, SHARES);
+        _fundHolder(charlie, SHARES);
+        _fundHolder(dave, SHARES);
+        _openOriginationDebt();
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -51,7 +29,7 @@ contract USD3RedemptionAuctionTest is Setup {
     function test_initializesBehindProxy() public view {
         assertEq(auction.owner(), admin);
         assertEq(auction.settler(), settler);
-        assertEq(auction.sink(), sink);
+        assertEq(auction.borrower(), origination);
         assertEq(auction.tickBps(), 25);
         assertEq(auction.maxDiscountBps(), 1_000);
         assertEq(auction.minBidShares(), MIN_BID);
@@ -60,11 +38,11 @@ contract USD3RedemptionAuctionTest is Setup {
 
     function test_cannotReinitializeProxyOrInitializeImplementation() public {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        USD3RedemptionAuction(address(auction)).initialize(admin, settler, sink, 25, 1_000, MIN_BID);
+        USD3RedemptionAuction(address(auction)).initialize(admin, settler, origination, 25, 1_000, MIN_BID);
 
         USD3RedemptionAuction implementation = new USD3RedemptionAuction(address(usd3), address(underlyingAsset));
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        implementation.initialize(admin, settler, sink, 25, 1_000, MIN_BID);
+        implementation.initialize(admin, settler, origination, 25, 1_000, MIN_BID);
     }
 
     function test_stateLivesInErc7201Namespace() public view {
@@ -111,6 +89,46 @@ contract USD3RedemptionAuctionTest is Setup {
     }
 
     /*//////////////////////////////////////////////////////////////
+                          REDEMPTION ACCOUNTING
+    //////////////////////////////////////////////////////////////*/
+
+    function test_settlementRepaysDebtBurnsSharesAndReturnsSpread() public {
+        _bid(alice, 1_000_000e6, 200);
+        uint256 repayment = strategy.previewRedeem(1_000_000e6);
+        uint256 payout = auction.quote(1_000_000e6, 200);
+        uint256 supplyBefore = usd3.totalSupply();
+        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
+        uint256 debtSharesBefore = _originationBorrowShares();
+
+        (uint256 burned, uint256 paid) = _settle(10_000_000e6);
+
+        assertEq(burned, 1_000_000e6);
+        assertEq(paid, payout);
+        assertEq(usd3.totalSupply(), supplyBefore - burned, "shares burned");
+        assertEq(underlyingAsset.balanceOf(alice), payout, "seller paid NAV less discount");
+        assertEq(
+            settlerBefore - underlyingAsset.balanceOf(settler), repayment, "settler funds exactly the NAV redeemed"
+        );
+        assertLt(_originationBorrowShares(), debtSharesBefore, "repayment applied to the origination debt");
+        assertEq(underlyingAsset.balanceOf(address(auction)), 0, "auction keeps nothing");
+        // The discount sits in USD3 as unreported profit: live NAV exceeds recorded assets by the spread.
+        assertApproxEqAbs(strategy.nav() - strategy.totalAssets(), repayment - payout, 2, "spread returned to USD3");
+    }
+
+    function test_spreadRaisesPriceForHoldersWhoStay() public {
+        _bid(alice, 2_000_000e6, 500);
+        uint256 ppsBefore = strategy.convertToAssets(1e6);
+
+        _settle(10_000_000e6);
+        vm.prank(management);
+        strategy.setProfitMaxUnlockTime(0);
+        vm.prank(keeper);
+        strategy.report();
+
+        assertGt(strategy.convertToAssets(1e6), ppsBefore, "redeeming below NAV is accretive");
+    }
+
+    /*//////////////////////////////////////////////////////////////
                                ALLOCATION
     //////////////////////////////////////////////////////////////*/
 
@@ -120,47 +138,35 @@ contract USD3RedemptionAuctionTest is Setup {
         _bid(charlie, 2_000_000e6, 150);
         _bid(dave, 4_000_000e6, 75);
 
-        uint256 cap = 5_000_000e6;
+        // Cap is repayment cash, i.e. the NAV redeemed: alice's 2M fits, then 3M NAV is split across bob and charlie.
+        uint256 cap = strategy.convertToAssets(5_000_000e6);
         uint256 aliceQuote = auction.quote(2_000_000e6, 200);
-        (uint256 spent, uint256 bought) = _settle(cap);
+        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
+        (uint256 burned,) = _settle(cap);
 
-        assertLe(spent, cap, "spent within cap");
-        assertApproxEqAbs(spent, cap, 10, "marginal level absorbs the rest of the cap");
+        assertApproxEqAbs(settlerBefore - underlyingAsset.balanceOf(settler), cap, 4, "repayment within cap");
+        assertApproxEqAbs(burned, 5_000_000e6, 4);
         assertEq(underlyingAsset.balanceOf(alice), aliceQuote, "alice filled in full at her discount");
         assertEq(auction.bidOf(alice).shares, 0, "filled bid removed");
 
-        uint256 bobPaid = underlyingAsset.balanceOf(bob);
-        uint256 charliePaid = underlyingAsset.balanceOf(charlie);
-        assertApproxEqRel(bobPaid * 2, charliePaid * 3, 1e12, "marginal level splits 60/40 by size");
-        assertApproxEqAbs(bobPaid + charliePaid, cap - aliceQuote, 10, "marginal level spends the remainder");
+        uint256 bobSold = 3_000_000e6 - auction.bidOf(bob).shares;
+        uint256 charlieSold = 2_000_000e6 - auction.bidOf(charlie).shares;
+        assertApproxEqRel(bobSold * 2, charlieSold * 3, 1e12, "marginal level splits 60/40 by size");
 
         assertEq(underlyingAsset.balanceOf(dave), 0, "shallower level unfilled");
         assertEq(auction.bidOf(dave).shares, 4_000_000e6, "unfilled bid stays on the book");
-        assertEq(usd3.balanceOf(sink), bought, "bought USD3 delivered to sink");
         assertEq(auction.round(), 1);
     }
 
     function test_partlyFilledBidKeepsRemainderForNextRound() public {
         _bid(alice, 2_000_000e6, 100);
-        (, uint256 bought) = _settle(auction.quote(1_000_000e6, 100));
-        assertApproxEqAbs(bought, 1_000_000e6, 1);
+        (uint256 burned,) = _settle(strategy.convertToAssets(1_000_000e6));
+        assertApproxEqAbs(burned, 1_000_000e6, 1);
         assertApproxEqAbs(auction.bidOf(alice).shares, 1_000_000e6, 1, "remainder stays bid");
 
-        (, bought) = _settle(10_000_000e6);
-        assertApproxEqAbs(bought, 1_000_000e6, 1, "next round fills the remainder");
+        (burned,) = _settle(10_000_000e6);
+        assertApproxEqAbs(burned, 1_000_000e6, 1, "next round fills the remainder");
         assertEq(auction.bidderCount(), 0);
-    }
-
-    function test_everyLevelFillsWhenCapCoversBook() public {
-        _bid(alice, 1_000_000e6, 100);
-        _bid(bob, 1_000_000e6, 0);
-
-        uint256 expected = auction.quote(1_000_000e6, 100) + auction.quote(1_000_000e6, 0);
-        (uint256 spent, uint256 bought) = _settle(10_000_000e6);
-
-        assertEq(spent, expected, "only the cost of the book is pulled");
-        assertEq(bought, 2_000_000e6);
-        assertEq(underlyingAsset.balanceOf(address(auction)), 0, "auction holds no USDC after settlement");
     }
 
     function test_unfundedBidIsRemovedAndCashFlowsToNextLevel() public {
@@ -171,7 +177,7 @@ contract USD3RedemptionAuctionTest is Setup {
 
         vm.expectEmit(true, true, false, false, address(auction));
         emit IUSD3RedemptionAuction.BidRemoved(1, alice);
-        _settle(auction.quote(1_000_000e6, 100));
+        _settle(strategy.convertToAssets(1_000_000e6));
 
         assertEq(auction.bidOf(alice).shares, 0, "unfunded bid removed");
         assertEq(underlyingAsset.balanceOf(alice), 0);
@@ -185,10 +191,19 @@ contract USD3RedemptionAuctionTest is Setup {
         usd3.approve(address(auction), 1_200_000e6);
         vm.stopPrank();
 
-        (, uint256 bought) = _settle(10_000_000e6);
+        (uint256 burned,) = _settle(10_000_000e6);
 
-        assertEq(bought, 1_200_000e6, "fill limited to allowance");
+        assertEq(burned, 1_200_000e6, "fill limited to allowance");
         assertEq(auction.bidOf(alice).shares, 800_000e6, "undelivered part stays bid");
+    }
+
+    function test_emptyRoundMovesNoCash() public {
+        _bid(alice, 1_000_000e6, 100);
+        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
+        (uint256 burned, uint256 paid) = _settle(0);
+        assertEq(burned + paid, 0);
+        assertEq(underlyingAsset.balanceOf(settler), settlerBefore);
+        assertEq(auction.round(), 1);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -250,9 +265,10 @@ contract USD3RedemptionAuctionTest is Setup {
         uint256 owed = auction.quote(1_000_000e6, 100);
         vm.mockCallRevert(address(underlyingAsset), abi.encodeCall(IERC20.transfer, (alice, owed)), "blacklisted");
 
+        uint256 supplyBefore = usd3.totalSupply();
         _settle(10_000_000e6);
         assertEq(auction.owedUsdc(alice), owed);
-        assertEq(usd3.balanceOf(sink), 1_000_000e6, "USD3 still delivered");
+        assertEq(usd3.totalSupply(), supplyBefore - 1_000_000e6, "shares still burned");
 
         vm.clearMockedCalls();
         address recovery = makeAddr("recovery");
@@ -278,7 +294,7 @@ contract USD3RedemptionAuctionTest is Setup {
         auction.settle(new address[](0), 0);
 
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
-        auction.setSink(alice);
+        auction.setBorrower(alice);
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.setSettler(alice);
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
@@ -291,6 +307,10 @@ contract USD3RedemptionAuctionTest is Setup {
         auction.settle(new address[](0), 0);
 
         vm.prank(admin);
+        auction.setBorrower(bob);
+        assertEq(auction.borrower(), bob);
+
+        vm.prank(admin);
         auction.transferOwnership(bob);
         assertEq(auction.owner(), bob);
     }
@@ -299,58 +319,23 @@ contract USD3RedemptionAuctionTest is Setup {
                                   FUZZ
     //////////////////////////////////////////////////////////////*/
 
-    function testFuzz_spendNeverExceedsCap(uint256 cap, uint16 d0, uint16 d1, uint16 d2, uint96 s0, uint96 s1) public {
-        cap = bound(cap, 0, 20_000_000e6);
+    function testFuzz_cashConservation(uint256 cap, uint16 d0, uint16 d1, uint16 d2, uint96 s0, uint96 s1) public {
+        cap = bound(cap, 0, 6_000_000e6);
         _bid(alice, bound(s0, MIN_BID, SHARES), uint16(bound(d0, 0, 40)) * 25);
         _bid(bob, bound(s1, MIN_BID, SHARES), uint16(bound(d1, 0, 40)) * 25);
         _bid(charlie, SHARES, uint16(bound(d2, 0, 40)) * 25);
 
         uint256 settlerBefore = underlyingAsset.balanceOf(settler);
-        (uint256 spent, uint256 bought) = _settle(cap);
+        uint256 supplyBefore = usd3.totalSupply();
+        (uint256 burned, uint256 paid) = _settle(cap);
+        uint256 repaid = settlerBefore - underlyingAsset.balanceOf(settler);
 
-        assertLe(spent, cap);
-        assertEq(settlerBefore - underlyingAsset.balanceOf(settler), spent);
-        assertEq(usd3.balanceOf(sink), bought);
+        assertLe(repaid, cap + 3, "repayment within cap plus one unit per fill");
+        assertLe(paid, repaid, "sellers never receive more than NAV");
+        assertEq(usd3.totalSupply(), supplyBefore - burned);
         assertEq(underlyingAsset.balanceOf(address(auction)), 0);
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                                HELPERS
-    //////////////////////////////////////////////////////////////*/
-
-    function _fundHolder(address holder) internal {
-        deal(address(underlyingAsset), holder, SHARES);
-        vm.startPrank(holder);
-        underlyingAsset.approve(address(strategy), SHARES);
-        strategy.deposit(SHARES, holder);
-        usd3.approve(address(auction), type(uint256).max);
-        vm.stopPrank();
-    }
-
-    function _bid(address holder, uint256 shares, uint16 discountBps) internal {
-        vm.prank(holder);
-        auction.placeBid(shares, discountBps);
-    }
-
-    /// @dev The book in settlement order: discount descending, then address ascending.
-    function _sortedBook() internal view returns (address[] memory list) {
-        list = auction.bidders();
-        for (uint256 i; i < list.length; ++i) {
-            for (uint256 j = i + 1; j < list.length; ++j) {
-                if (_before(list[j], list[i])) (list[i], list[j]) = (list[j], list[i]);
-            }
-        }
-    }
-
-    function _before(address a, address b) internal view returns (bool) {
-        uint16 da = auction.bidOf(a).discountBps;
-        uint16 db = auction.bidOf(b).discountBps;
-        return da > db || (da == db && a < b);
-    }
-
-    function _settle(uint256 cap) internal returns (uint256 spent, uint256 bought) {
-        address[] memory list = _sortedBook();
-        vm.prank(settler);
-        (spent, bought) = auction.settle(list, cap);
+        assertEq(
+            underlyingAsset.balanceOf(alice) + underlyingAsset.balanceOf(bob) + underlyingAsset.balanceOf(charlie), paid
+        );
     }
 }

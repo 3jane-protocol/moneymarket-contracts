@@ -4,10 +4,12 @@ pragma solidity >=0.8.22 <0.9.0;
 /// @title IUSD3RedemptionAuction
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
-/// @notice Discount-to-NAV redemption book for USD3. Holders post a bid on-chain (how many USD3 shares they will sell
-/// and the discount to NAV they accept), approve the auction for those shares and keep the USD3 in their wallet. The
-/// settler settles the whole book in one transaction against a USDC cap: deepest discount first, the level the cap
-/// runs out in pro-rata, each seller paid NAV at settlement less their own discount.
+/// @notice The protocol's discount-to-NAV redemption queue for USD3. Holders post a bid on-chain (how many USD3 shares
+/// they will redeem and the discount to NAV they accept) and keep the USD3 in their wallet, or in the Morpho adapter's
+/// market. Once a week the settler sends the week's loan repayments and settles the whole book in one transaction:
+/// the repayment is applied to the origination account's MorphoCredit debt, the bought shares are redeemed from USD3
+/// against that cash and burned, each seller is paid NAV less their own discount, and the difference goes back to
+/// USD3 for the holders who stay.
 interface IUSD3RedemptionAuction {
     /// @notice A holder's standing offer. One per holder; placing again replaces it.
     /// @param shares USD3 shares still offered.
@@ -19,19 +21,30 @@ interface IUSD3RedemptionAuction {
         bool fromMorpho;
     }
 
-    event AuctionInitialized(address indexed owner, address indexed settler, address indexed sink);
+    event AuctionInitialized(address indexed owner, address indexed settler, address indexed borrower);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event SettlerSet(address indexed settler);
-    event SinkSet(address indexed sink);
+    event BorrowerSet(address indexed borrower);
     event MorphoAdapterSet(address indexed adapter);
     event BidPlaced(address indexed owner, uint256 shares, uint16 discountBps, bool fromMorpho);
     event BidCancelled(address indexed owner);
-    /// @notice A bid had nothing deliverable (no balance or allowance) at settlement and was removed.
+    /// @notice A bid had nothing deliverable at settlement and was removed.
     event BidRemoved(uint64 indexed round, address indexed owner);
     event BidFilled(
-        uint64 indexed round, address indexed owner, uint16 discountBps, uint256 sharesSold, uint256 usdcPaid
+        uint64 indexed round, address indexed owner, uint16 discountBps, uint256 sharesRedeemed, uint256 usdcPaid
     );
-    event RoundSettled(uint64 indexed round, uint256 usdcCap, uint256 usdcSpent, uint256 sharesBought);
+    /// @param repaid Repayment applied to the borrower's debt, equal to the NAV of the shares redeemed.
+    /// @param paidToSellers USDC paid to sellers.
+    /// @param sharesBurned USD3 shares redeemed and burned.
+    /// @param returnedToUsd3 The discount, sent back to USD3.
+    event RoundSettled(
+        uint64 indexed round,
+        uint256 usdcCap,
+        uint256 repaid,
+        uint256 paidToSellers,
+        uint256 sharesBurned,
+        uint256 returnedToUsd3
+    );
     event PayoutDeferred(address indexed owner, uint256 usdc);
     event OwedWithdrawn(address indexed owner, address indexed to, uint256 usdc);
 
@@ -58,7 +71,7 @@ interface IUSD3RedemptionAuction {
     /// @notice Post or replace the caller's bid. The caller must also approve this contract for `shares` USD3.
     function placeBid(uint256 shares, uint16 discountBps) external;
 
-    /// @notice Post or replace the caller's bid to sell USD3 that is collateral in the Morpho adapter's market. The
+    /// @notice Post or replace the caller's bid to redeem USD3 that is collateral in the Morpho adapter's market. The
     /// caller must authorize the adapter on Morpho Blue. Each fill repays the caller's debt from the proceeds before
     /// the collateral is withdrawn; the discount is capped at the adapter's `maxDiscountBps`.
     function placeMorphoBid(uint256 shares, uint16 discountBps) external;
@@ -73,18 +86,25 @@ interface IUSD3RedemptionAuction {
                                 SETTLER
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Settle the whole book, spending at most `usdcCap` USDC pulled from the settler.
-    /// @param sortedBidders Every active bidder exactly once, sorted by discount, deepest first.
-    /// @return spent USDC paid to sellers.
-    /// @return bought USD3 shares delivered to the sink.
-    function settle(address[] calldata sortedBidders, uint256 usdcCap) external returns (uint256 spent, uint256 bought);
+    /// @notice Settle the whole book with this week's repayment cash, pulled from the settler.
+    /// @dev The settler needs `repaid` USDC (the NAV of the shares redeemed, at most `usdcCap` plus one unit of
+    /// rounding per fill) plus the Morpho sellers' payouts, which are returned to it in the same transaction.
+    /// @param sortedBidders Every active bidder exactly once, sorted by discount descending, then address ascending.
+    /// @param usdcCap Most repayment cash to apply this round; levels fill deepest first until the NAV redeemed reaches
+    /// it.
+    /// @return sharesBurned USD3 shares redeemed and burned.
+    /// @return paidToSellers USDC paid to sellers.
+    function settle(address[] calldata sortedBidders, uint256 usdcCap)
+        external
+        returns (uint256 sharesBurned, uint256 paidToSellers);
 
     /*//////////////////////////////////////////////////////////////
                                  OWNER
     //////////////////////////////////////////////////////////////*/
 
     function setSettler(address settler) external;
-    function setSink(address sink) external;
+    /// @notice The MorphoCredit borrower whose debt each round's repayment is applied to (the origination account).
+    function setBorrower(address borrower) external;
     /// @notice Set the Morpho adapter, or zero to stop Morpho bids filling. The adapter must name this auction.
     function setMorphoAdapter(address adapter) external;
     function transferOwnership(address newOwner) external;
@@ -97,7 +117,7 @@ interface IUSD3RedemptionAuction {
     function usdc() external view returns (address);
     function owner() external view returns (address);
     function settler() external view returns (address);
-    function sink() external view returns (address);
+    function borrower() external view returns (address);
     function morphoAdapter() external view returns (address);
     function tickBps() external view returns (uint16);
     function maxDiscountBps() external view returns (uint16);
@@ -109,6 +129,6 @@ interface IUSD3RedemptionAuction {
     function bidders() external view returns (address[] memory);
     function bidderCount() external view returns (uint256);
     function owedUsdc(address owner) external view returns (uint256);
-    /// @notice USDC paid for `shares` at `discountBps` below current NAV.
+    /// @notice USDC paid to a seller for `shares` at `discountBps` below current NAV.
     function quote(uint256 shares, uint16 discountBps) external view returns (uint256);
 }
