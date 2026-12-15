@@ -15,6 +15,20 @@ interface IMorphoBlueMarket {
         uint256 lltv;
     }
 
+    struct Authorization {
+        address authorizer;
+        address authorized;
+        bool isAuthorized;
+        uint256 nonce;
+        uint256 deadline;
+    }
+
+    struct Signature {
+        uint8 v;
+        bytes32 r;
+        bytes32 s;
+    }
+
     function repay(
         MarketParams calldata marketParams,
         uint256 assets,
@@ -27,6 +41,8 @@ interface IMorphoBlueMarket {
         external;
 
     function accrueInterest(MarketParams calldata marketParams) external;
+
+    function setAuthorizationWithSig(Authorization calldata authorization, Signature calldata signature) external;
 
     function isAuthorized(address authorizer, address authorized) external view returns (bool);
 

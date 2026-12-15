@@ -7,6 +7,7 @@ import {IUSD3RedemptionAuction} from "../../../src/usd3/interfaces/IUSD3Redempti
 import {IUSD3MorphoLoopAdapter} from "../../../src/usd3/interfaces/IUSD3MorphoLoopAdapter.sol";
 import {IMorphoBlueMarket} from "../../../src/usd3/interfaces/IMorphoBlueMarket.sol";
 import {IOracle} from "../../../src/interfaces/IOracle.sol";
+import {AUTHORIZATION_TYPEHASH} from "../../../src/libraries/ConstantsLib.sol";
 import {MockMorphoBlue, MockUsd3NavOracle} from "./mocks/MockMorphoBlue.sol";
 
 contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
@@ -14,8 +15,10 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
     MockMorphoBlue internal morpho;
     IMorphoBlueMarket.MarketParams internal params;
 
-    address internal looper = makeAddr("looper");
-    address internal holder = makeAddr("holder");
+    address internal looper;
+    uint256 internal looperKey;
+    address internal holder;
+    uint256 internal holderKey;
 
     uint256 internal constant COLLATERAL = 1_000_000e6;
     uint256 internal constant DEBT = 900_000e6; // 90% LTV at NAV 1, under the 91.5% LLTV
@@ -23,6 +26,8 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
 
     function setUp() public override {
         super.setUp();
+        (looper, looperKey) = makeAddrAndKey("looper");
+        (holder, holderKey) = makeAddrAndKey("holder");
 
         morpho = new MockMorphoBlue();
         params = IMorphoBlueMarket.MarketParams({
@@ -36,7 +41,6 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         vm.prank(admin);
         auction.setSource(address(adapter), true);
 
-        // Lender liquidity for the looper to borrow on Morpho Blue.
         address lender = makeAddr("lender");
         deal(address(underlyingAsset), lender, 50_000_000e6);
         vm.startPrank(lender);
@@ -44,7 +48,6 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         morpho.supply(params, 50_000_000e6, lender);
         vm.stopPrank();
 
-        // Vault holders so USD3 can lend to the origination account.
         _fundHolder(makeAddr("vaultHolderA"), SHARES);
         _fundHolder(makeAddr("vaultHolderB"), SHARES);
         _fundHolder(makeAddr("vaultHolderC"), SHARES);
@@ -57,13 +60,13 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
                                  FILLS
     //////////////////////////////////////////////////////////////*/
 
-    function test_fullFillRepaysDebtRedeemsCollateralAndPaysTheRest() public {
-        _morphoBid(looper, COLLATERAL, 200);
+    function test_signedAuthorizationFullFill() public {
+        assertFalse(morpho.isAuthorized(looper, address(adapter)), "nothing authorized on-chain before the sweep");
         uint256 proceeds = auction.quote(COLLATERAL, 200);
         uint256 supplyBefore = usd3.totalSupply();
         uint256 settlerBefore = underlyingAsset.balanceOf(settler);
 
-        (uint256 burned, uint256 paid) = _settle(10_000_000e6);
+        (uint256 burned, uint256 paid) = _sweep(_one(_loopFill(COLLATERAL, 200, COLLATERAL, true)));
 
         assertEq(paid, proceeds);
         assertEq(burned, COLLATERAL);
@@ -73,93 +76,79 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         assertEq(usd3.totalSupply(), supplyBefore - COLLATERAL, "collateral redeemed and burned");
         // The looper held the DEBT USDC they borrowed; the sale repaid DEBT and paid them proceeds - DEBT.
         assertEq(underlyingAsset.balanceOf(looper), proceeds, "looper ends with the full sale value");
-        assertEq(
-            settlerBefore - underlyingAsset.balanceOf(settler),
-            strategy.previewRedeem(COLLATERAL),
-            "settler's net outlay is the repayment; the fronted payout came back"
-        );
+        assertEq(settlerBefore - underlyingAsset.balanceOf(settler), strategy.previewRedeem(COLLATERAL));
         assertEq(underlyingAsset.balanceOf(address(adapter)), 0, "adapter holds nothing");
-        assertEq(underlyingAsset.balanceOf(address(auction)), 0, "auction holds nothing");
-        assertEq(auction.bidderCount(), 0);
     }
 
     function test_partialFillRepaysProceedsAndKeepsPositionHealthy() public {
-        _morphoBid(looper, COLLATERAL, 200);
-        uint256 cap = strategy.convertToAssets(COLLATERAL / 2);
         uint256 proceeds = auction.quote(COLLATERAL / 2, 200);
+        _sweep(_one(_loopFill(COLLATERAL, 200, COLLATERAL / 2, true)));
 
-        (uint256 burned,) = _settle(cap);
-
-        assertApproxEqAbs(burned, COLLATERAL / 2, 1);
         assertApproxEqAbs(morpho.borrowAssets(params, looper), DEBT - proceeds, 2, "proceeds went to the debt");
         (,, uint128 collateral) = morpho.position(adapter.marketId(), looper);
-        assertApproxEqAbs(collateral, COLLATERAL / 2, 1);
+        assertEq(collateral, COLLATERAL / 2);
         assertEq(underlyingAsset.balanceOf(looper), DEBT, "no USDC to the looper until the debt is clear");
-        assertApproxEqAbs(auction.bidOf(looper).shares, COLLATERAL / 2, 1, "remainder stays bid");
         assertGe(collateral * 0.915e18 / 1e18, morpho.borrowAssets(params, looper), "still healthy");
     }
 
-    function test_walletAndMorphoBidsSettleInOneBook() public {
+    function test_walletAndLooperInOneSweep() public {
         _fundHolder(holder, 1_000_000e6);
-        vm.prank(holder);
-        auction.placeBid(1_000_000e6, 300, address(0));
-        _morphoBid(looper, COLLATERAL, 100);
+        IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](2);
+        fills[0] = _walletFill(holder, holderKey, 1_000_000e6, 300, 1_000_000e6);
+        fills[1] = _loopFill(COLLATERAL, 100, COLLATERAL, true);
         uint256 supplyBefore = usd3.totalSupply();
 
-        _settle(10_000_000e6);
+        _sweep(fills);
 
         assertEq(underlyingAsset.balanceOf(holder), auction.quote(1_000_000e6, 300), "wallet seller paid");
         assertEq(morpho.borrowAssets(params, looper), 0, "looper unwound");
         assertEq(usd3.totalSupply(), supplyBefore - 2_000_000e6, "both redeemed");
     }
 
+    function test_priorOnChainAuthorizationNeedsNoSignature() public {
+        vm.prank(looper);
+        morpho.setAuthorization(address(adapter), true);
+        (uint256 burned,) = _sweep(_one(_loopFill(COLLATERAL, 200, COLLATERAL, false)));
+        assertEq(burned, COLLATERAL);
+    }
+
     /*//////////////////////////////////////////////////////////////
-                          ELIGIBILITY AND GUARDS
+                                 GUARDS
     //////////////////////////////////////////////////////////////*/
 
-    function test_unauthorizedLooperIsRemoved() public {
-        _morphoBid(looper, COLLATERAL, 200);
-        vm.prank(looper);
-        morpho.setAuthorization(address(adapter), false);
-
-        vm.expectEmit(true, true, false, false, address(auction));
-        emit IUSD3RedemptionAuction.BidRemoved(1, looper);
-        (uint256 burned,) = _settle(10_000_000e6);
-        assertEq(burned, 0);
-        assertEq(morpho.borrowAssets(params, looper), DEBT, "position untouched");
+    function test_unauthorizedLooperRevertsTheSweep() public {
+        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL, false);
+        vm.prank(settler);
+        vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
+        auction.sweep(round, bytes32(0), _one(f));
     }
 
-    function test_unhealthyPositionIsSkipped() public {
-        _morphoBid(looper, COLLATERAL, 200);
+    function test_authorizationForAnotherAddressIsIgnored() public {
+        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL, false);
+        f.auth = _signMorphoAuth(looperKey, looper, makeAddr("someoneElse"));
+        vm.prank(settler);
+        vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
+        auction.sweep(round, bytes32(0), _one(f));
+        assertFalse(morpho.isAuthorized(looper, makeAddr("someoneElse")), "not submitted");
+    }
+
+    function test_unhealthyPositionRevertsTheSweep() public {
         // Oracle drops 5%: 1M * 0.95 * 91.5% = 869k < 900k debt.
         vm.mockCall(params.oracle, abi.encodeCall(IOracle.price, ()), abi.encode(uint256(0.95e36)));
-
-        assertEq(adapter.deliverable(looper, COLLATERAL, 200), 0);
-        (uint256 burned,) = _settle(10_000_000e6);
-        assertEq(burned, 0, "left to Morpho liquidators");
-    }
-
-    function test_morphoBidRespectsAdapterDiscountCap() public {
-        vm.prank(looper);
-        vm.expectRevert(IUSD3RedemptionAuction.InvalidDiscount.selector);
-        auction.placeBid(COLLATERAL, 850, address(adapter));
-
-        vm.prank(admin);
-        auction.setSource(address(adapter), false);
-        vm.prank(looper);
-        vm.expectRevert(IUSD3RedemptionAuction.UnknownSource.selector);
-        auction.placeBid(COLLATERAL, 200, address(adapter));
+        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL / 10, true);
+        vm.prank(settler);
+        vm.expectRevert(MockMorphoBlue.Unhealthy.selector);
+        auction.sweep(round, bytes32(0), _one(f));
     }
 
     function test_deliverOnlyFromAuctionAndNeverBelowFloor() public {
         vm.expectRevert(IUSD3MorphoLoopAdapter.NotAuction.selector);
-        adapter.deliver(looper, COLLATERAL, type(uint256).max);
+        adapter.deliver(looper, COLLATERAL, type(uint256).max, "");
 
-        // Even the auction cannot pay less than NAV less the adapter's max discount.
         uint256 floor = auction.quote(COLLATERAL, MAX_LOOP_DISCOUNT);
         vm.prank(address(auction));
         vm.expectRevert(IUSD3MorphoLoopAdapter.PriceBelowFloor.selector);
-        adapter.deliver(looper, COLLATERAL, floor - 1);
+        adapter.deliver(looper, COLLATERAL, floor - 1, "");
     }
 
     function test_constructorRejectsBadConfig() public {
@@ -184,12 +173,32 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         usd3.approve(address(morpho), collateral);
         morpho.supplyCollateral(params, collateral, who, "");
         morpho.borrow(params, debt, who, who);
-        morpho.setAuthorization(address(adapter), true);
         vm.stopPrank();
     }
 
-    function _morphoBid(address who, uint256 shares, uint16 discountBps) internal {
-        vm.prank(who);
-        auction.placeBid(shares, discountBps, address(adapter));
+    function _loopFill(uint256 bidShares, uint16 discountBps, uint256 fillShares, bool withAuth)
+        internal
+        view
+        returns (IUSD3RedemptionAuction.Fill memory f)
+    {
+        f.bid = _bid(looper, bidShares, discountBps, 1, address(adapter));
+        f.signature = _signBid(looperKey, f.bid);
+        if (withAuth) f.auth = _signMorphoAuth(looperKey, looper, address(adapter));
+        f.shares = fillShares;
+    }
+
+    function _signMorphoAuth(uint256 key, address authorizer, address authorized) internal view returns (bytes memory) {
+        IMorphoBlueMarket.Authorization memory a = IMorphoBlueMarket.Authorization({
+            authorizer: authorizer,
+            authorized: authorized,
+            isAuthorized: true,
+            nonce: morpho.nonce(authorizer),
+            deadline: block.timestamp + 7 days
+        });
+        bytes32 digest = keccak256(
+            abi.encodePacked("\x19\x01", morpho.DOMAIN_SEPARATOR(), keccak256(abi.encode(AUTHORIZATION_TYPEHASH, a)))
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encode(a, IMorphoBlueMarket.Signature({v: v, r: r, s: s}));
     }
 }

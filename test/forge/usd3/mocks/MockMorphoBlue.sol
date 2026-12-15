@@ -7,6 +7,7 @@ import {IOracle} from "../../../../src/interfaces/IOracle.sol";
 import {IUSD3} from "../../../../src/usd3/interfaces/IUSD3.sol";
 import {MathLib} from "../../../../src/libraries/MathLib.sol";
 import {SharesMathLib} from "../../../../src/libraries/SharesMathLib.sol";
+import {DOMAIN_TYPEHASH, AUTHORIZATION_TYPEHASH} from "../../../../src/libraries/ConstantsLib.sol";
 import {IMorphoBlueMarket} from "../../../../src/usd3/interfaces/IMorphoBlueMarket.sol";
 
 /// @title MockMorphoBlue
@@ -38,6 +39,7 @@ contract MockMorphoBlue {
     mapping(bytes32 => Market) public market;
     mapping(bytes32 => mapping(address => Position)) public position;
     mapping(address => mapping(address => bool)) public isAuthorized;
+    mapping(address => uint256) public nonce;
 
     error Unauthorized();
     error Unhealthy();
@@ -45,6 +47,27 @@ contract MockMorphoBlue {
 
     function setAuthorization(address authorized, bool newIsAuthorized) external {
         isAuthorized[msg.sender][authorized] = newIsAuthorized;
+    }
+
+    /// @dev Morpho Blue's signed authorization: EIP-712 over (chainId, this) with sequential nonces.
+    function setAuthorizationWithSig(
+        IMorphoBlueMarket.Authorization calldata authorization,
+        IMorphoBlueMarket.Signature calldata signature
+    ) external {
+        require(block.timestamp <= authorization.deadline, "signature expired");
+        require(authorization.nonce == nonce[authorization.authorizer]++, "invalid nonce");
+        bytes32 digest = keccak256(
+            abi.encodePacked(
+                "\x19\x01", DOMAIN_SEPARATOR(), keccak256(abi.encode(AUTHORIZATION_TYPEHASH, authorization))
+            )
+        );
+        address signatory = ecrecover(digest, signature.v, signature.r, signature.s);
+        require(signatory != address(0) && authorization.authorizer == signatory, "invalid signature");
+        isAuthorized[authorization.authorizer][authorization.authorized] = authorization.isAuthorized;
+    }
+
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, block.chainid, address(this)));
     }
 
     function accrueInterest(IMorphoBlueMarket.MarketParams calldata) external {}

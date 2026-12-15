@@ -8,14 +8,13 @@ import {IRedemptionSource} from "./IRedemptionSource.sol";
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
 /// @notice Redemption source for holders whose USD3 is collateral in one Morpho Blue market (USD3 collateral, USDC
-/// loan). For each fill it repays the holder's debt with the payout, withdraws the sold USD3 collateral to the auction
-/// and pays any remaining USDC to the holder.
-/// @dev Holders authorize this adapter on Morpho Blue (`setAuthorization`), not the auction: the adapter is
-/// non-upgradeable and only ever repays first, then withdraws collateral, at no less than NAV less `maxDiscountBps`.
+/// loan). For each fill it applies the holder's signed Morpho authorization, repays their debt with the payout,
+/// withdraws the sold USD3 collateral to the auction and pays any remaining USDC to the holder.
+/// @dev `auth` is `abi.encode(IMorphoBlueMarket.Authorization, IMorphoBlueMarket.Signature)` authorizing this adapter,
+/// or empty when the holder has already authorized it. The adapter is non-upgradeable, only ever repays first and
+/// then withdraws collateral, and never sells below NAV less `maxDiscountBps`.
 interface IUSD3MorphoLoopAdapter is IRedemptionSource {
     event Unwound(address indexed looper, uint256 sharesSold, uint256 usdcIn, uint256 debtRepaid, uint256 usdcToLooper);
-    event PayoutDeferred(address indexed looper, uint256 usdc);
-    event OwedWithdrawn(address indexed looper, address indexed to, uint256 usdc);
 
     error ZeroAddress();
     error InvalidMarket();
@@ -23,12 +22,11 @@ interface IUSD3MorphoLoopAdapter is IRedemptionSource {
     error NotAuction();
     error PriceBelowFloor();
 
-    /// @notice Withdraw USDC a fill could not deliver to the caller, to `to`.
-    function withdrawOwed(address to) external;
-
     function morpho() external view returns (address);
     function auction() external view returns (address);
     function marketId() external view returns (bytes32);
     function marketParams() external view returns (IMorphoBlueMarket.MarketParams memory);
-    function owedUsdc(address looper) external view returns (uint256);
+    /// @notice Deepest discount the adapter sells at; below `1 - lltv`, so paying the proceeds into the debt before
+    /// withdrawing the collateral never leaves a healthy position unhealthy.
+    function maxDiscountBps() external view returns (uint16);
 }
