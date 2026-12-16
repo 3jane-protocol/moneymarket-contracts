@@ -155,6 +155,18 @@ Targeted local command for LCC changes:
 - The bare `catch` in `_supplyToMorpho` (`src/usd3/USD3.sol:409`) swallows callee out-of-gas as well as reverts, via the 63/64 rule. On the permissionless deposit path a depositor can size transaction gas so the Morpho supply OOGs, the catch fires, and the deposit completes undeployed with a misleading `RebalanceDeferred`. The gas cost falls entirely on that depositor and a later tend deploys the funds; the other callers reach it through `onlyKeepers` entrypoints. Informational, no action needed.
 - `_pendingLoss()` (`src/usd3/USD3.sol:181-183`) can be switched off by donating USDC or waUSDC, since `nav()` (`USD3.sol:699-701`) rises while stored `totalAssets` does not. Masking a loss `L` requires donating `L` and unlocks at most `L·j/b` of extra deployment (`j` = junior share of supply, `b` = backing ratio). Where the subordination cap actually binds, `j/b ≤ 1`, so the donation costs at least what it unlocks and is unrecoverable — not an economic attack. Informational, no action needed.
 
+## USD3 Redemption Auction (`src/usd3/USD3RedemptionAuction.sol`)
+
+- Design and flow: `docs/architecture.md` (USD3 Redemption Auction).
+- Trusted by design: holders trust the posted root (no signed bids); the owner (timelock) sets sources and the borrower and can `withdraw` any balance; the proxy admin (7-day timelock) can replace the logic.
+- A claim repays the borrower's debt rather than donating because the cash leaves the loan book: auction −repaid, debt −repaid, winner +payout, spread accrued (USD3 NAV unchanged). `sweepSpread` sends the accrued spread to the owner-set `spreadRecipient` (initially USD3); round funding never spends it and `withdraw` cannot take it. An owner-set `operator` (an EOA) can only move idle USDC to the owner-set `idleRecipient` via `withdrawIdle`; it cannot open rounds.
+- An allowlisted source acts only for holders who set it up, gets an exact `payout` approval and must deliver exactly `shares`; a bad source can cost its own users their payout, not auction funds or USD3 accounting.
+- Claims revert unless USD3's ring fence is at or below its redeemable cash before the claim; release the fence accordingly before opening a round.
+- A posted repayment obligation or nonzero `minBorrow` on the borrower can make claims revert, and total claims are capped by the borrower's debt.
+- `REPAY_MARGIN` (10 base units) covers the repayment's three round-downs into USD3 and must stay ≥ ceil(waUSDC rate) + 1.
+- Each unwinder's `maxDiscountBps` must be at least the deepest discount the auction fills for that source.
+- Do not keep a round open across a `CreditLine.settle`; claims price at the last reported NAV.
+
 ## Operational Preconditions Committed to Auditors
 
 These include commitments made on the record in the Guardian Audits review and owner-approved residual-risk
