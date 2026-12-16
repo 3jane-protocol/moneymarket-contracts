@@ -48,7 +48,8 @@ interface IVmEvmVersion {
 
 /**
  * @title USD3RedemptionAuctionForkTest
- * @notice Sweeps signed bids through the auction proxy against the live USD3 proxy (upgraded to the current
+ * @notice Opens a round and claims allocations through the auction proxy against the live USD3 proxy (upgraded to the
+ * current
  * implementation) and its own permit, MorphoCredit, the production Helper and the origination account's real debt,
  * plus a looper on the live Morpho Blue USD3/USDC market authorizing the adapter by signature.
  */
@@ -63,7 +64,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
 
     address internal admin = makeAddr("admin");
     address internal settler = makeAddr("settler");
-    // The protocol origination account: the borrower each sweep's repayment is applied to.
+    // The protocol origination account: the borrower each claim's repayment is applied to.
     address internal constant ORIGINATION = 0x3Ff3ff33D20a086834A095ed6ed562c9e189291b;
     uint256 internal constant HOLDING = 1_000_000e6;
 
@@ -86,7 +87,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         vm.prank(ITokenizedStrategy(USD3_PROXY).keeper());
         ITokenizedStrategy(USD3_PROXY).report();
         // Redemptions only reach cash beyond the LCC ring fence. Model the state after management has released it for
-        // settled purchases, so a sweep's repayment is redeemable.
+        // settled purchases, so a claim's repayment is redeemable.
         uint256 fence = USD3(USD3_PROXY).ringFencedLiquidity();
         if (fence > 0) {
             vm.prank(ITokenizedStrategy(USD3_PROXY).management());
@@ -94,12 +95,11 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         }
 
         USD3RedemptionAuction implementation = new USD3RedemptionAuction(USD3_PROXY, USDC);
-        bytes memory init = abi.encodeCall(USD3RedemptionAuction.initialize, (admin, settler, ORIGINATION, 1_000));
+        bytes memory init =
+            abi.encodeCall(USD3RedemptionAuction.initialize, (admin, settler, ORIGINATION, 1_000, 7 days));
         auction = IUSD3RedemptionAuction(address(new TransparentUpgradeableProxy(address(implementation), admin, init)));
 
         dealUSDC(settler, 10_000_000e6);
-        vm.prank(settler);
-        usdc().approve(address(auction), type(uint256).max);
 
         adapter = new USD3MorphoLoopAdapter(MORPHO_BLUE, address(auction), _marketParams(), 825);
         vm.prank(admin);
@@ -111,23 +111,23 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         assertEq(adapter.marketId(), USD3_USDC_MARKET);
     }
 
-    function test_fork_walletSweepUnderUsd3Permit() public requiresFork {
+    function test_fork_walletClaimUnderUsd3Permit() public requiresFork {
         // Fresh labels: forge's default "alice"/"bob" keys are public and carry EIP-7702 delegations on mainnet.
         (address alice, uint256 aliceKey) = makeAddrAndKey("usd3-redemption-fork-alice");
         deal(USD3_PROXY, alice, HOLDING, true);
 
-        IUSD3RedemptionAuction.Fill memory f;
-        f.bid = _bid(alice, HOLDING, 200, address(0));
-        f.signature = _sign(aliceKey, auction.hashBid(f.bid));
-        f.auth = _signPermit(aliceKey, alice, HOLDING);
-        f.shares = HOLDING;
+        IUSD3RedemptionAuction.Allocation memory a =
+            IUSD3RedemptionAuction.Allocation({shares: HOLDING, discountBps: 200, source: address(0)});
+        bytes32[] memory proof = _openWith(alice, a);
 
         uint256 payout = auction.quote(HOLDING, 200);
         uint256 repayment = vault.previewRedeem(HOLDING);
         uint256 supplyBefore = usd3.totalSupply();
         uint256 debtBefore = _originationBorrowShares();
 
-        _sweep(f);
+        bytes memory permit = _signPermit(aliceKey, alice, HOLDING);
+        vm.prank(alice);
+        auction.claim(round, a, proof, HOLDING, permit);
 
         assertEq(usdc().balanceOf(alice), payout, "alice paid NAV less her discount");
         assertEq(usd3.balanceOf(alice), 0, "alice delivered under her permit");
@@ -157,15 +157,15 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         morpho.borrow(p, auction.quote(HOLDING, 0) * 90 / 100, 0, looper, looper);
         vm.stopPrank();
 
-        IUSD3RedemptionAuction.Fill memory f;
-        f.bid = _bid(looper, HOLDING, 200, address(adapter));
-        f.signature = _sign(looperKey, auction.hashBid(f.bid));
-        f.auth = _signMorphoAuth(morpho, looperKey, looper);
-        f.shares = HOLDING;
+        IUSD3RedemptionAuction.Allocation memory a =
+            IUSD3RedemptionAuction.Allocation({shares: HOLDING, discountBps: 200, source: address(adapter)});
+        bytes32[] memory proof = _openWith(looper, a);
+        bytes memory auth = _signMorphoAuth(morpho, looperKey, looper);
         uint256 proceeds = auction.quote(HOLDING, 200);
         uint256 supplyBefore = usd3.totalSupply();
 
-        _sweep(f);
+        vm.prank(looper);
+        auction.claim(round, a, proof, HOLDING, auth);
 
         (, uint128 borrowShares, uint128 collateral) = morpho.position(USD3_USDC_MARKET, looper);
         assertEq(borrowShares, 0, "debt repaid");
@@ -178,19 +178,26 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
                                 HELPERS
     //////////////////////////////////////////////////////////////*/
 
-    function _bid(address owner, uint256 shares, uint16 discountBps, address source)
+    /// @dev Opens the round with a two-leaf book (the allocation plus another winner's), funded with its NAV plus
+    /// payout headroom, and returns the allocation's proof.
+    function _openWith(address owner, IUSD3RedemptionAuction.Allocation memory a)
         internal
-        view
-        returns (IUSD3RedemptionAuction.Bid memory)
+        returns (bytes32[] memory proof)
     {
-        return IUSD3RedemptionAuction.Bid({
-            owner: owner, shares: shares, discountBps: discountBps, round: round, nonce: 1, source: source
-        });
-    }
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(round, owner, a.shares, a.discountBps, a.source))));
+        bytes32 other = keccak256(
+            bytes.concat(keccak256(abi.encode(round, makeAddr("otherWinner"), uint256(1e6), uint16(100), address(0))))
+        );
+        bytes32 root =
+            leaf < other ? keccak256(abi.encodePacked(leaf, other)) : keccak256(abi.encodePacked(other, leaf));
+        uint256 funding = vault.previewRedeem(a.shares) + auction.quote(a.shares, a.discountBps);
 
-    function _sign(uint256 key, bytes32 digest) internal pure returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
-        return abi.encodePacked(r, s, v);
+        vm.startPrank(settler);
+        usdc().transfer(address(auction), funding);
+        auction.openRound(round, root, funding);
+        vm.stopPrank();
+        proof = new bytes32[](1);
+        proof[0] = other;
     }
 
     function _signPermit(uint256 key, address owner, uint256 value) internal view returns (bytes memory) {
@@ -220,13 +227,6 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
         return abi.encode(a, IMorphoBlueMarket.Signature({v: v, r: r, s: s}));
-    }
-
-    function _sweep(IUSD3RedemptionAuction.Fill memory f) internal {
-        IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](1);
-        fills[0] = f;
-        vm.prank(settler);
-        auction.sweep(round, fills);
     }
 
     function _originationBorrowShares() internal view returns (uint256 shares) {

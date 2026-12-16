@@ -15,8 +15,8 @@ import {
 } from "../../../../lib/openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 
 /// @dev Shared fixture: the auction behind a proxy, an origination account with MorphoCredit debt, the production
-/// Helper registered on MorphoCredit, a settler holding the week's repayment cash, and helpers to sign bids and USD3
-/// permits the way holders do off-chain.
+/// Helper registered on MorphoCredit, a settler holding the week's repayment cash, and helpers that build a round's
+/// book and Merkle tree the way 3Jane does off-chain.
 abstract contract RedemptionAuctionFixture is Setup {
     bytes32 internal constant PERMIT_TYPEHASH =
         keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
@@ -32,6 +32,7 @@ abstract contract RedemptionAuctionFixture is Setup {
     uint256 internal constant SHARES = 4_000_000e6;
     uint256 internal constant ORIGINATION_DEBT = 10_000_000e6;
     uint16 internal constant MAX_DISCOUNT = 1_000;
+    uint64 internal constant CLAIM_PERIOD = 7 days;
 
     uint64 internal round;
 
@@ -42,7 +43,7 @@ abstract contract RedemptionAuctionFixture is Setup {
 
         USD3RedemptionAuction implementation = new USD3RedemptionAuction(address(usd3), address(underlyingAsset));
         bytes memory init =
-            abi.encodeCall(USD3RedemptionAuction.initialize, (admin, settler, origination, MAX_DISCOUNT));
+            abi.encodeCall(USD3RedemptionAuction.initialize, (admin, settler, origination, MAX_DISCOUNT, CLAIM_PERIOD));
         auction = IUSD3RedemptionAuction(address(new TransparentUpgradeableProxy(address(implementation), admin, init)));
         round = uint64(block.timestamp);
     }
@@ -58,8 +59,6 @@ abstract contract RedemptionAuctionFixture is Setup {
         MorphoCredit(address(morphoCredit)).setHelper(address(production));
 
         deal(address(underlyingAsset), settler, 100_000_000e6);
-        vm.prank(settler);
-        underlyingAsset.approve(address(auction), type(uint256).max);
     }
 
     function _fundHolder(address holder, uint256 assets) internal {
@@ -72,22 +71,7 @@ abstract contract RedemptionAuctionFixture is Setup {
         vm.stopPrank();
     }
 
-    function _bid(address holder, uint256 shares, uint16 discountBps, uint256 nonce, address source)
-        internal
-        view
-        returns (IUSD3RedemptionAuction.Bid memory)
-    {
-        return IUSD3RedemptionAuction.Bid({
-            owner: holder, shares: shares, discountBps: discountBps, round: round, nonce: nonce, source: source
-        });
-    }
-
-    function _signBid(uint256 key, IUSD3RedemptionAuction.Bid memory b) internal view returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, auction.hashBid(b));
-        return abi.encodePacked(r, s, v);
-    }
-
-    /// @dev The holder's USD3 permit letting the auction take `value` shares, encoded as the fill's `auth`.
+    /// @dev The holder's USD3 permit letting the auction take `value` shares, encoded as a claim's `auth`.
     function _signPermit(uint256 key, address holder, uint256 value) internal view returns (bytes memory) {
         uint256 deadline = block.timestamp + 7 days;
         bytes32 structHash = keccak256(
@@ -101,30 +85,95 @@ abstract contract RedemptionAuctionFixture is Setup {
         return abi.encode(deadline, v, r, s);
     }
 
-    /// @dev A wallet fill as the settler would submit it: the signed bid, its permit, and the shares allocated.
-    function _walletFill(address holder, uint256 key, uint256 bidShares, uint16 discountBps, uint256 fillShares)
+    /*//////////////////////////////////////////////////////////////
+                    ROUND BOOK (what 3Jane builds off-chain)
+    //////////////////////////////////////////////////////////////*/
+
+    address[] internal allocOwners;
+    IUSD3RedemptionAuction.Allocation[] internal allocs;
+
+    /// @dev Adds a winning allocation to the current round's book; returns its index.
+    function _allocate(address holder, uint256 shares, uint16 discountBps, address source)
         internal
-        view
-        returns (IUSD3RedemptionAuction.Fill memory f)
+        returns (uint256 index)
     {
-        f.bid = _bid(holder, bidShares, discountBps, 1, address(0));
-        f.signature = _signBid(key, f.bid);
-        f.auth = _signPermit(key, holder, bidShares);
-        f.shares = fillShares;
+        allocOwners.push(holder);
+        allocs.push(IUSD3RedemptionAuction.Allocation({shares: shares, discountBps: discountBps, source: source}));
+        return allocs.length - 1;
     }
 
-    function _sweep(IUSD3RedemptionAuction.Fill[] memory fills) internal returns (uint256 burned, uint256 paid) {
-        vm.prank(settler);
-        (burned, paid) = auction.sweep(round, fills);
+    /// @dev Managers send `funding` to the auction, then the settler opens the round with the book's root.
+    function _open(uint256 funding) internal {
+        vm.startPrank(settler);
+        underlyingAsset.transfer(address(auction), funding);
+        auction.openRound(round, _root(), funding);
+        vm.stopPrank();
     }
 
-    function _one(IUSD3RedemptionAuction.Fill memory f)
-        internal
-        pure
-        returns (IUSD3RedemptionAuction.Fill[] memory fills)
-    {
-        fills = new IUSD3RedemptionAuction.Fill[](1);
-        fills[0] = f;
+    /// @dev Funding equal to the NAV of every allocation, plus the payout headroom source claims need.
+    function _fundingForBook() internal view returns (uint256 funding) {
+        for (uint256 i; i < allocs.length; ++i) {
+            funding += strategy.previewRedeem(allocs[i].shares);
+            if (allocs[i].source != address(0)) funding += auction.quote(allocs[i].shares, allocs[i].discountBps);
+        }
+    }
+
+    function _claim(uint256 index, uint256 shares, bytes memory auth) internal returns (uint256 payout) {
+        vm.prank(allocOwners[index]);
+        payout = auction.claim(round, allocs[index], _proof(index), shares, auth);
+    }
+
+    function _leaf(uint256 i) internal view returns (bytes32) {
+        return keccak256(
+            bytes.concat(
+                keccak256(abi.encode(round, allocOwners[i], allocs[i].shares, allocs[i].discountBps, allocs[i].source))
+            )
+        );
+    }
+
+    function _layer0() internal view returns (bytes32[] memory layer) {
+        layer = new bytes32[](allocs.length);
+        for (uint256 i; i < layer.length; ++i) {
+            layer[i] = _leaf(i);
+        }
+    }
+
+    function _up(bytes32[] memory layer) internal pure returns (bytes32[] memory next) {
+        next = new bytes32[]((layer.length + 1) / 2);
+        for (uint256 i; i < next.length; ++i) {
+            if (2 * i + 1 == layer.length) {
+                next[i] = layer[2 * i];
+            } else {
+                (bytes32 a, bytes32 b) = layer[2 * i] < layer[2 * i + 1]
+                    ? (layer[2 * i], layer[2 * i + 1])
+                    : (layer[2 * i + 1], layer[2 * i]);
+                next[i] = keccak256(abi.encodePacked(a, b));
+            }
+        }
+    }
+
+    function _root() internal view returns (bytes32) {
+        bytes32[] memory layer = _layer0();
+        while (layer.length > 1) {
+            layer = _up(layer);
+        }
+        return layer[0];
+    }
+
+    function _proof(uint256 index) internal view returns (bytes32[] memory proof) {
+        bytes32[] memory layer = _layer0();
+        bytes32[] memory buf = new bytes32[](32);
+        uint256 n;
+        while (layer.length > 1) {
+            uint256 sibling = index ^ 1;
+            if (sibling < layer.length) buf[n++] = layer[sibling];
+            layer = _up(layer);
+            index /= 2;
+        }
+        proof = new bytes32[](n);
+        for (uint256 i; i < n; ++i) {
+            proof[i] = buf[i];
+        }
     }
 
     function _originationBorrowShares() internal view returns (uint256) {

@@ -5,44 +5,34 @@ pragma solidity >=0.8.22 <0.9.0;
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
 /// @notice The protocol's blind, discount-to-NAV redemption queue for USD3. Holders sign a bid off-chain (shares and
-/// discount for one round) together with the authorization that lets the auction take the shares: a USD3 permit for
-/// wallet USD3, or what an allowlisted redemption source needs (for example a Morpho Blue authorization). Nothing is
-/// on-chain until the settler sweeps the round: it submits the fills it allocated off-chain, the week's repayment is
-/// applied to the origination account's MorphoCredit debt, the shares are redeemed from USD3 in the same transaction
-/// and burned, each seller is paid NAV less their own discount, and the difference goes back to USD3.
-/// @dev Bids are not binding and last one round: a holder who moves their USD3, revokes the allowance or spends the
-/// signed permit's or authorization's nonce drops out, and the settler leaves them out of the sweep. Allocation
-/// (deepest discount first, pro-rata at the margin) is computed off-chain, and the round's book is published so it can
-/// be checked against each holder's signed bid. A holder places at most one wallet bid per round: a later permit
-/// replaces the allowance an earlier bid's remaining fills would draw on.
+/// discount for one round); it approves nothing and is never sent on-chain. After the round's cutoff 3Jane allocates
+/// (deepest discount first, pro-rata at the margin), its managers send the round's repayment USDC to this contract,
+/// and the settler opens the round with a Merkle root of the winning allocations. During the claim period each winner
+/// claims: their shares are taken, the repayment for them is applied to the origination account's MorphoCredit debt,
+/// the shares are redeemed from USD3 in the same transaction and burned, the winner is paid NAV at claim time less
+/// their own discount, and the difference goes back to USD3. After the period, unused funding goes back to the settler.
+/// @dev Leaves follow OpenZeppelin's StandardMerkleTree:
+/// `keccak256(bytes.concat(keccak256(abi.encode(round, owner, shares, discountBps, source))))` with types
+/// `(uint64, address, uint256, uint16, address)`. The book and tree are published so each holder can check their
+/// allocation against their signed bid.
 interface IUSD3RedemptionAuction {
-    /// @notice A holder's signed offer for one round.
-    /// @param owner The holder, who signs the bid.
-    /// @param shares Most USD3 shares the holder will sell.
-    /// @param discountBps Discount to NAV the holder accepts, in basis points.
-    /// @param round The round (its cutoff timestamp) the bid is for.
-    /// @param nonce Holder-chosen; identifies the bid so its fills can be totalled.
-    /// @param source Zero for USD3 in the holder's wallet, otherwise the allowlisted source that delivers it.
-    struct Bid {
-        address owner;
+    /// @notice A winning allocation, one leaf of the round's root.
+    /// @param shares Most USD3 shares the owner may redeem.
+    /// @param discountBps Discount to NAV the owner bid, in basis points.
+    /// @param source Zero for USD3 in the owner's wallet, otherwise the allowlisted source that delivers it.
+    struct Allocation {
         uint256 shares;
         uint16 discountBps;
-        uint64 round;
-        uint256 nonce;
         address source;
     }
 
-    /// @param bid The signed terms.
-    /// @param signature The owner's EIP-712 signature over `bid`.
-    /// @param auth For a wallet bid, the owner's USD3 permit for `bid.shares` as `abi.encode(deadline, v, r, s)`, or
-    /// empty to rely on an existing allowance. For a source bid, passed to the source.
-    /// @param shares Shares to redeem from this bid in this sweep. A bid may be filled across several sweeps of its
-    /// round, up to `bid.shares` in total.
-    struct Fill {
-        Bid bid;
-        bytes signature;
-        bytes auth;
-        uint256 shares;
+    /// @param root Merkle root of the round's allocations; zero until the round is opened.
+    /// @param deadline Last timestamp at which the round's allocations can be claimed.
+    /// @param funding Repayment USDC still reserved for the round.
+    struct Round {
+        bytes32 root;
+        uint64 deadline;
+        uint256 funding;
     }
 
     event AuctionInitialized(address indexed owner, address indexed settler, address indexed borrower);
@@ -50,59 +40,81 @@ interface IUSD3RedemptionAuction {
     event SettlerSet(address indexed settler);
     event BorrowerSet(address indexed borrower);
     event SourceSet(address indexed source, bool allowed);
-    event BidFilled(
-        uint64 indexed round,
-        address indexed owner,
-        uint256 nonce,
-        uint16 discountBps,
-        uint256 sharesRedeemed,
-        uint256 usdcPaid
-    );
+    event ClaimPeriodSet(uint64 claimPeriod);
+    event RoundOpened(uint64 indexed round, bytes32 root, uint256 funding, uint64 deadline);
     /// @param repaid Repayment applied to the borrower's debt, equal to the NAV of the shares redeemed.
     /// @param returnedToUsd3 The discount, sent back to USD3.
-    event Swept(
-        uint64 indexed round, uint256 repaid, uint256 paidToSellers, uint256 sharesBurned, uint256 returnedToUsd3
+    event Claimed(
+        uint64 indexed round,
+        address indexed owner,
+        address source,
+        uint16 discountBps,
+        uint256 sharesRedeemed,
+        uint256 usdcPaid,
+        uint256 repaid,
+        uint256 returnedToUsd3
     );
+    event RoundClosed(uint64 indexed round, uint256 returned);
 
     error ZeroAddress();
     error InvalidConfig();
     error NotOwner();
     error NotSettler();
     error PendingLoss();
-    error RoundNotClosed();
-    error WrongRound(uint256 index);
-    error BadSignature(uint256 index);
-    error InvalidDiscount(uint256 index);
-    error InvalidFill(uint256 index);
-    error UnknownSource(uint256 index);
-    /// @notice A redemption source delivered a different number of shares than its fill.
+    error RoundNotOver();
+    error RoundAlreadyOpened();
+    error InsufficientFunding();
+    error ClaimPeriodOver();
+    error ClaimPeriodActive();
+    error InvalidProof();
+    error InvalidDiscount();
+    error InvalidClaim();
+    error UnknownSource();
+    /// @notice A redemption source delivered a different number of shares than claimed.
     error ShortDelivery(address source);
 
-    /// @notice Redeem `fills` for `round`, funded by this week's repayment cash pulled from the settler.
-    /// @dev Pulls the NAV of the shares redeemed (the repayment) plus the payouts for source fills, which come back to
-    /// the settler in the same transaction. Any fill that cannot execute reverts the sweep. A round can be swept in as
-    /// many calls as needed, across blocks; each call settles on its own, and a bid's fills are totalled across them.
-    /// @return sharesBurned USD3 shares redeemed and burned.
-    /// @return paidToSellers USDC paid to sellers.
-    function sweep(uint64 round, Fill[] calldata fills) external returns (uint256 sharesBurned, uint256 paidToSellers);
+    /// @notice Open `round` for claims, reserving `funding` USDC already sent to this contract for its repayments.
+    /// @dev Only after the round's cutoff (`round` is its timestamp). Claims are accepted for `claimPeriod` from now.
+    /// A source claim also draws its payout from the round's funding until the redemption returns it, so fund the
+    /// round at least that far above the NAV allocated.
+    function openRound(uint64 round, bytes32 root, uint256 funding) external;
+
+    /// @notice Redeem up to the caller's allocation in `round` at NAV less the allocation's discount.
+    /// @param shares Shares to redeem now; an allocation may be claimed in several calls, up to its size in total.
+    /// @param auth For a wallet allocation, an optional USD3 permit for `shares` as `abi.encode(deadline, v, r, s)`,
+    /// or empty to use an existing allowance. For a source allocation, passed to the source.
+    /// @return payout USDC paid for the shares, to the caller or through the source.
+    function claim(
+        uint64 round,
+        Allocation calldata allocation,
+        bytes32[] calldata proof,
+        uint256 shares,
+        bytes calldata auth
+    ) external returns (uint256 payout);
+
+    /// @notice After the claim period, return the round's unused funding to the settler.
+    function closeRound(uint64 round) external;
 
     function setSettler(address settler) external;
-    /// @notice The MorphoCredit borrower whose debt each sweep's repayment is applied to (the origination account).
+    /// @notice The MorphoCredit borrower whose debt each claim's repayment is applied to (the origination account).
     function setBorrower(address borrower) external;
     function setSource(address source, bool allowed) external;
+    function setClaimPeriod(uint64 claimPeriod) external;
     function transferOwnership(address newOwner) external;
 
-    /// @notice The EIP-712 digest an owner signs for `bid`.
-    function hashBid(Bid calldata bid) external view returns (bytes32);
-    /// @notice USDC paid to a seller for `shares` at `discountBps` below current NAV.
+    /// @notice USDC paid for `shares` at `discountBps` below current NAV.
     function quote(uint256 shares, uint16 discountBps) external view returns (uint256);
+    function getRound(uint64 round) external view returns (Round memory);
+    /// @notice Shares claimed so far against `owner`'s `allocation` in `round`.
+    function claimed(uint64 round, address owner, Allocation calldata allocation) external view returns (uint256);
+    /// @notice USDC reserved across all rounds not yet closed.
+    function reserved() external view returns (uint256);
     function usd3() external view returns (address);
     function usdc() external view returns (address);
     function owner() external view returns (address);
     function settler() external view returns (address);
     function borrower() external view returns (address);
     function maxDiscountBps() external view returns (uint16);
-    /// @notice Shares filled so far against the bid `(owner, nonce)`.
-    function filledShares(address owner, uint256 nonce) external view returns (uint256);
+    function claimPeriod() external view returns (uint64);
     function isSource(address source) external view returns (bool);
 }

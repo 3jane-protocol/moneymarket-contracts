@@ -4,8 +4,7 @@ pragma solidity >=0.8.22 <0.9.0;
 import {IERC20} from "../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Permit} from "../../lib/openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {SafeERC20} from "../../lib/openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {ECDSA} from "../../lib/openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import {EIP712} from "../../lib/openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import {MerkleProof} from "../../lib/openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {Initializable} from "../../lib/openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {IHelper} from "../interfaces/IHelper.sol";
 import {IMorphoCredit} from "../interfaces/IMorpho.sol";
@@ -18,20 +17,16 @@ import {IRedemptionSource} from "./interfaces/IRedemptionSource.sol";
 /// @custom:contact support@3jane.xyz
 /// @notice See `IUSD3RedemptionAuction`.
 /// @dev Deployed behind a TransparentUpgradeableProxy; all mutable state lives in the ERC-7201 namespace
-/// `3jane.storage.USD3RedemptionAuction`. The EIP-712 domain is rebuilt for the proxy's address at call time.
+/// `3jane.storage.USD3RedemptionAuction`.
 ///
-/// `sweep` checks each fill against its signed bid, pulls the repayment (NAV of all shares redeemed) from the settler,
-/// collects the shares, applies the repayment to the borrower's MorphoCredit debt through the protocol Helper and
-/// redeems the shares from USD3 in the same transaction, so the cash the repayment adds is consumed before anyone else
-/// can withdraw it. Sellers get NAV less their discount; the difference goes to USD3 rather than to the debt, which
-/// would hand it to the borrower.
-contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 {
+/// `claim` checks the caller's allocation against the round's root, takes the shares, applies their NAV from the
+/// round's funding to the borrower's MorphoCredit debt through the protocol Helper and redeems the shares from USD3 in
+/// the same transaction, so the cash the repayment adds is consumed before anyone else can withdraw it. The caller gets
+/// NAV less their discount; the difference goes to USD3 rather than to the debt, which would hand it to the borrower.
+contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
     using SafeERC20 for IERC20;
 
     uint256 internal constant BPS = 10_000;
-
-    bytes32 public constant BID_TYPEHASH =
-        keccak256("Bid(address owner,uint256 shares,uint16 discountBps,uint64 round,uint256 nonce,address source)");
 
     /// @custom:storage-location erc7201:3jane.storage.USD3RedemptionAuction
     struct AuctionStorage {
@@ -39,7 +34,10 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         address settler;
         address borrower;
         uint16 maxDiscountBps;
-        mapping(address owner => mapping(uint256 nonce => uint256)) filled;
+        uint64 claimPeriod;
+        uint256 reserved;
+        mapping(uint64 round => Round) rounds;
+        mapping(bytes32 leaf => uint256) claimed;
         mapping(address source => bool) isSource;
     }
 
@@ -51,7 +49,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
     IERC20 internal immutable USD3;
     IERC20 internal immutable USDC;
 
-    constructor(address usd3_, address usdc_) EIP712("USD3RedemptionAuction", "1") {
+    constructor(address usd3_, address usdc_) {
         if (usd3_ == address(0) || usdc_ == address(0)) revert ZeroAddress();
         USD3 = IERC20(usd3_);
         USDC = IERC20(usdc_);
@@ -59,57 +57,71 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
     }
 
     /// @param owner_ Admin (the timelock).
-    /// @param settler_ Account that sweeps rounds and supplies the repayment cash.
-    /// @param borrower_ MorphoCredit borrower whose debt each sweep's repayment is applied to.
-    /// @param maxDiscountBps_ Deepest discount any fill may carry.
-    function initialize(address owner_, address settler_, address borrower_, uint16 maxDiscountBps_)
-        external
-        initializer
-    {
-        if (owner_ == address(0) || settler_ == address(0) || borrower_ == address(0)) revert ZeroAddress();
-        if (maxDiscountBps_ >= BPS) revert InvalidConfig();
+    /// @param settler_ Account that opens rounds and receives unused funding.
+    /// @param borrower_ MorphoCredit borrower whose debt each claim's repayment is applied to.
+    /// @param maxDiscountBps_ Deepest discount any allocation may carry.
+    /// @param claimPeriod_ Seconds an opened round accepts claims.
+    function initialize(
+        address owner_,
+        address settler_,
+        address borrower_,
+        uint16 maxDiscountBps_,
+        uint64 claimPeriod_
+    ) external initializer {
+        if (owner_ == address(0) || settler_ == address(0) || borrower_ == address(0)) {
+            revert ZeroAddress();
+        }
+        if (maxDiscountBps_ >= BPS || claimPeriod_ == 0) revert InvalidConfig();
         AuctionStorage storage $ = _storage();
         $.owner = owner_;
         $.settler = settler_;
         $.borrower = borrower_;
         $.maxDiscountBps = maxDiscountBps_;
+        $.claimPeriod = claimPeriod_;
         emit AuctionInitialized(owner_, settler_, borrower_);
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function sweep(uint64 round, Fill[] calldata fills) external returns (uint256 sharesBurned, uint256 paidToSellers) {
+    function openRound(uint64 round, bytes32 root, uint256 funding) external {
         AuctionStorage storage $ = _storage();
         if (msg.sender != $.settler) revert NotSettler();
-        if (round > block.timestamp) revert RoundNotClosed();
-        if (_pendingLoss()) revert PendingLoss();
+        if (round > block.timestamp) revert RoundNotOver();
+        if (root == bytes32(0)) revert InvalidConfig();
+        Round storage r = $.rounds[round];
+        if (r.root != bytes32(0)) revert RoundAlreadyOpened();
+        if (USDC.balanceOf(address(this)) < $.reserved + funding) revert InsufficientFunding();
 
-        uint256[] memory payouts = new uint256[](fills.length);
-        uint256 sourcePayouts;
-        for (uint256 i; i < fills.length; ++i) {
-            payouts[i] = _check($, round, fills[i], i);
-            sharesBurned += fills[i].shares;
-            paidToSellers += payouts[i];
-            if (fills[i].bid.source != address(0)) sourcePayouts += payouts[i];
-        }
+        uint64 deadline = uint64(block.timestamp) + $.claimPeriod;
+        r.root = root;
+        r.deadline = deadline;
+        r.funding = funding;
+        $.reserved += funding;
+        emit RoundOpened(round, root, funding, deadline);
+    }
 
-        uint256 repaid = IUSD3(address(USD3)).previewRedeem(sharesBurned);
-        USDC.safeTransferFrom(msg.sender, address(this), repaid + sourcePayouts);
+    /// @inheritdoc IUSD3RedemptionAuction
+    function claim(
+        uint64 round,
+        Allocation calldata allocation,
+        bytes32[] calldata proof,
+        uint256 shares,
+        bytes calldata auth
+    ) external returns (uint256 payout) {
+        uint256 repaid;
+        (repaid, payout) = _reserve(round, allocation, proof, shares);
+        _settle(round, allocation, shares, payout, repaid, auth);
+    }
 
-        for (uint256 i; i < fills.length; ++i) {
-            _collect(fills[i], payouts[i]);
-        }
-        uint256 redeemed = _repayAndRedeem($.borrower, repaid, sharesBurned);
-
-        for (uint256 i; i < fills.length; ++i) {
-            Bid calldata b = fills[i].bid;
-            if (b.source == address(0)) USDC.safeTransfer(b.owner, payouts[i]);
-            emit BidFilled(round, b.owner, b.nonce, b.discountBps, fills[i].shares, payouts[i]);
-        }
-        if (sourcePayouts > 0) USDC.safeTransfer(msg.sender, sourcePayouts);
-        uint256 spread = redeemed - paidToSellers;
-        if (spread > 0) USDC.safeTransfer(address(USD3), spread);
-
-        emit Swept(round, repaid, paidToSellers, sharesBurned, spread);
+    /// @inheritdoc IUSD3RedemptionAuction
+    function closeRound(uint64 round) external {
+        AuctionStorage storage $ = _storage();
+        Round storage r = $.rounds[round];
+        if (block.timestamp <= r.deadline) revert ClaimPeriodActive();
+        uint256 returned = r.funding;
+        r.funding = 0;
+        $.reserved -= returned;
+        if (returned > 0) USDC.safeTransfer($.settler, returned);
+        emit RoundClosed(round, returned);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -141,6 +153,14 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
+    function setClaimPeriod(uint64 claimPeriod_) external {
+        AuctionStorage storage $ = _onlyOwner();
+        if (claimPeriod_ == 0) revert InvalidConfig();
+        $.claimPeriod = claimPeriod_;
+        emit ClaimPeriodSet(claimPeriod_);
+    }
+
+    /// @inheritdoc IUSD3RedemptionAuction
     function transferOwnership(address newOwner) external {
         AuctionStorage storage $ = _onlyOwner();
         if (newOwner == address(0)) revert ZeroAddress();
@@ -153,15 +173,20 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
     //////////////////////////////////////////////////////////////*/
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function hashBid(Bid calldata b) public view returns (bytes32) {
-        return _hashTypedDataV4(
-            keccak256(abi.encode(BID_TYPEHASH, b.owner, b.shares, b.discountBps, b.round, b.nonce, b.source))
-        );
-    }
-
-    /// @inheritdoc IUSD3RedemptionAuction
     function quote(uint256 shares, uint16 discountBps) public view returns (uint256) {
         return IUSD3(address(USD3)).convertToAssets(shares) * (BPS - discountBps) / BPS;
+    }
+
+    function getRound(uint64 round) external view returns (Round memory) {
+        return _storage().rounds[round];
+    }
+
+    function claimed(uint64 round, address owner_, Allocation calldata allocation) external view returns (uint256) {
+        return _storage().claimed[_leaf(round, owner_, allocation)];
+    }
+
+    function reserved() external view returns (uint256) {
+        return _storage().reserved;
     }
 
     function usd3() external view returns (address) {
@@ -188,8 +213,8 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         return _storage().maxDiscountBps;
     }
 
-    function filledShares(address owner_, uint256 nonce) external view returns (uint256) {
-        return _storage().filled[owner_][nonce];
+    function claimPeriod() external view returns (uint64) {
+        return _storage().claimPeriod;
     }
 
     function isSource(address source) external view returns (bool) {
@@ -200,41 +225,76 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
                                 INTERNAL
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Validates fill `i` against its signed bid, adds it to the bid's filled total (which may never exceed the
-    /// signed size, so a bid can be filled across several sweeps but never beyond it) and returns the seller's payout.
-    function _check(AuctionStorage storage $, uint64 round, Fill calldata f, uint256 i) internal returns (uint256) {
-        Bid calldata b = f.bid;
-        if (b.round != round) revert WrongRound(i);
-        if (ECDSA.recover(hashBid(b), f.signature) != b.owner) revert BadSignature(i);
-        if (b.discountBps > $.maxDiscountBps) revert InvalidDiscount(i);
-        uint256 filledAfter = $.filled[b.owner][b.nonce] + f.shares;
-        if (f.shares == 0 || filledAfter > b.shares) revert InvalidFill(i);
-        $.filled[b.owner][b.nonce] = filledAfter;
-        if (b.source != address(0) && !$.isSource[b.source]) revert UnknownSource(i);
-        return quote(f.shares, b.discountBps);
+    function _leaf(uint64 round, address owner_, Allocation calldata a) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(round, owner_, a.shares, a.discountBps, a.source))));
     }
 
-    /// @dev Brings a fill's shares into this contract: from the owner's wallet under their permit, or from the source
-    /// with its payout, checking the source delivered exactly.
-    function _collect(Fill calldata f, uint256 payout) internal {
-        Bid calldata b = f.bid;
-        if (b.source == address(0)) {
-            if (f.auth.length != 0) _permit(b.owner, b.shares, f.auth);
-            USD3.safeTransferFrom(b.owner, address(this), f.shares);
+    /// @dev Checks the caller's allocation against the round, records the claim and draws its repayment from the
+    /// round's funding. Returns the repayment (NAV of `shares`) and the caller's payout.
+    function _reserve(uint64 round, Allocation calldata allocation, bytes32[] calldata proof, uint256 shares)
+        internal
+        returns (uint256 repaid, uint256 payout)
+    {
+        AuctionStorage storage $ = _storage();
+        Round storage r = $.rounds[round];
+        if (block.timestamp > r.deadline) revert ClaimPeriodOver();
+        if (_pendingLoss()) revert PendingLoss();
+        if (allocation.discountBps > $.maxDiscountBps) revert InvalidDiscount();
+        if (allocation.source != address(0) && !$.isSource[allocation.source]) revert UnknownSource();
+
+        bytes32 leaf = _leaf(round, msg.sender, allocation);
+        if (!MerkleProof.verifyCalldata(proof, r.root, leaf)) revert InvalidProof();
+        uint256 claimedAfter = $.claimed[leaf] + shares;
+        if (shares == 0 || claimedAfter > allocation.shares) revert InvalidClaim();
+        $.claimed[leaf] = claimedAfter;
+
+        repaid = IUSD3(address(USD3)).previewRedeem(shares);
+        payout = quote(shares, allocation.discountBps);
+        // A source claim fronts the payout from the round's funding until the redemption returns it.
+        uint256 needed = allocation.source == address(0) ? repaid : repaid + payout;
+        if (needed > r.funding) revert InsufficientFunding();
+        r.funding -= repaid;
+        $.reserved -= repaid;
+    }
+
+    /// @dev Collects the shares, repays and redeems, pays a wallet claimant and returns the discount to USD3.
+    function _settle(
+        uint64 round,
+        Allocation calldata allocation,
+        uint256 shares,
+        uint256 payout,
+        uint256 repaid,
+        bytes calldata auth
+    ) internal {
+        address source = allocation.source;
+        _collect(source, shares, payout, auth);
+        uint256 redeemed = _repayAndRedeem(_storage().borrower, repaid, shares);
+        if (source == address(0)) USDC.safeTransfer(msg.sender, payout);
+        uint256 spread = redeemed - payout;
+        if (spread > 0) USDC.safeTransfer(address(USD3), spread);
+        emit Claimed(round, msg.sender, source, allocation.discountBps, shares, payout, repaid, spread);
+    }
+
+    /// @dev Brings the claimed shares into this contract: from the caller's wallet, submitting their permit first if
+    /// given, or from the source with its payout, checking the source delivered exactly.
+    function _collect(address source, uint256 shares, uint256 payout, bytes calldata auth) internal {
+        if (source == address(0)) {
+            if (auth.length != 0) _permit(shares, auth);
+            USD3.safeTransferFrom(msg.sender, address(this), shares);
             return;
         }
         uint256 before = USD3.balanceOf(address(this));
-        USDC.forceApprove(b.source, payout);
-        IRedemptionSource(b.source).deliver(b.owner, f.shares, payout, f.auth);
-        USDC.forceApprove(b.source, 0);
-        if (USD3.balanceOf(address(this)) - before != f.shares) revert ShortDelivery(b.source);
+        USDC.forceApprove(source, payout);
+        IRedemptionSource(source).deliver(msg.sender, shares, payout, auth);
+        USDC.forceApprove(source, 0);
+        if (USD3.balanceOf(address(this)) - before != shares) revert ShortDelivery(source);
     }
 
-    /// @dev Submits the owner's USD3 permit. A failure (for example someone submitted this permit first) is ignored;
+    /// @dev Submits the caller's USD3 permit. A failure (for example someone submitted this permit first) is ignored;
     /// the transfer that follows needs the allowance either way.
-    function _permit(address owner_, uint256 value, bytes calldata auth) internal {
+    function _permit(uint256 value, bytes calldata auth) internal {
         (uint256 deadline, uint8 v, bytes32 r, bytes32 s) = abi.decode(auth, (uint256, uint8, bytes32, bytes32));
-        try IERC20Permit(address(USD3)).permit(owner_, address(this), value, deadline, v, r, s) {} catch {}
+        try IERC20Permit(address(USD3)).permit(msg.sender, address(this), value, deadline, v, r, s) {} catch {}
     }
 
     /// @dev Applies `repaid` to the borrower's MorphoCredit debt through the protocol Helper, then redeems `shares`

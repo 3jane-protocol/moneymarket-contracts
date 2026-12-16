@@ -8,7 +8,7 @@ import {IRedemptionSource} from "./IRedemptionSource.sol";
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
 /// @notice Redemption source for holders whose USD3 is collateral in one Morpho Blue market (USD3 collateral, USDC
-/// loan). For each fill it applies the holder's signed Morpho authorization, repays their debt with the payout,
+/// loan). For each claim it applies the holder's signed Morpho authorization, repays their debt with the payout,
 /// withdraws the sold USD3 collateral to the auction and pays any remaining USDC to the holder.
 /// @dev `auth` is `abi.encode(IMorphoBlueMarket.Authorization, IMorphoBlueMarket.Signature)` authorizing this adapter,
 /// or empty when the holder has already authorized it. The adapter is non-upgradeable, only ever repays first and

@@ -3,7 +3,6 @@ pragma solidity ^0.8.18;
 
 import {RedemptionAuctionFixture} from "./utils/RedemptionAuctionFixture.sol";
 import {USD3MorphoLoopAdapter} from "../../../src/usd3/USD3MorphoLoopAdapter.sol";
-import {IUSD3RedemptionAuction} from "../../../src/usd3/interfaces/IUSD3RedemptionAuction.sol";
 import {IUSD3MorphoLoopAdapter} from "../../../src/usd3/interfaces/IUSD3MorphoLoopAdapter.sol";
 import {IMorphoBlueMarket} from "../../../src/usd3/interfaces/IMorphoBlueMarket.sol";
 import {IOracle} from "../../../src/interfaces/IOracle.sol";
@@ -57,32 +56,34 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
     }
 
     /*//////////////////////////////////////////////////////////////
-                                 FILLS
+                                 CLAIMS
     //////////////////////////////////////////////////////////////*/
 
-    function test_signedAuthorizationFullFill() public {
-        assertFalse(morpho.isAuthorized(looper, address(adapter)), "nothing authorized on-chain before the sweep");
+    function test_signedAuthorizationFullClaim() public {
+        assertFalse(morpho.isAuthorized(looper, address(adapter)), "nothing authorized on-chain before the claim");
+        uint256 l = _allocateLoop(200);
+        uint256 funding = _fundingForBook();
+        _open(funding);
         uint256 proceeds = auction.quote(COLLATERAL, 200);
         uint256 supplyBefore = usd3.totalSupply();
-        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
 
-        (uint256 burned, uint256 paid) = _sweep(_one(_loopFill(COLLATERAL, 200, COLLATERAL, true)));
+        assertEq(_claim(l, COLLATERAL, _signMorphoAuth(looperKey, looper, address(adapter))), proceeds);
 
-        assertEq(paid, proceeds);
-        assertEq(burned, COLLATERAL);
         assertEq(morpho.borrowAssets(params, looper), 0, "debt fully repaid");
         (,, uint128 collateral) = morpho.position(adapter.marketId(), looper);
         assertEq(collateral, 0, "collateral withdrawn");
         assertEq(usd3.totalSupply(), supplyBefore - COLLATERAL, "collateral redeemed and burned");
         // The looper held the DEBT USDC they borrowed; the sale repaid DEBT and paid them proceeds - DEBT.
         assertEq(underlyingAsset.balanceOf(looper), proceeds, "looper ends with the full sale value");
-        assertEq(settlerBefore - underlyingAsset.balanceOf(settler), strategy.previewRedeem(COLLATERAL));
+        assertEq(funding - auction.getRound(round).funding, strategy.previewRedeem(COLLATERAL), "NAV drawn");
         assertEq(underlyingAsset.balanceOf(address(adapter)), 0, "adapter holds nothing");
     }
 
-    function test_partialFillRepaysProceedsAndKeepsPositionHealthy() public {
+    function test_partialClaimRepaysProceedsAndKeepsPositionHealthy() public {
+        uint256 l = _allocateLoop(200);
+        _open(_fundingForBook());
         uint256 proceeds = auction.quote(COLLATERAL / 2, 200);
-        _sweep(_one(_loopFill(COLLATERAL, 200, COLLATERAL / 2, true)));
+        _claim(l, COLLATERAL / 2, _signMorphoAuth(looperKey, looper, address(adapter)));
 
         assertApproxEqAbs(morpho.borrowAssets(params, looper), DEBT - proceeds, 2, "proceeds went to the debt");
         (,, uint128 collateral) = morpho.position(adapter.marketId(), looper);
@@ -91,68 +92,73 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         assertGe(collateral * 0.915e18 / 1e18, morpho.borrowAssets(params, looper), "still healthy");
     }
 
-    function test_walletAndLooperInOneSweep() public {
+    function test_looperClaimsInParts() public {
+        uint256 l = _allocateLoop(200);
+        _open(_fundingForBook());
+        bytes memory auth = _signMorphoAuth(looperKey, looper, address(adapter));
+        _claim(l, COLLATERAL / 2, auth);
+        // The second claim resubmits the same signed authorization; it is already applied, so Morpho rejects it and
+        // the adapter carries on with the authorization in place.
+        vm.warp(block.timestamp + 1 days);
+        _claim(l, COLLATERAL / 2, auth);
+
+        assertEq(morpho.borrowAssets(params, looper), 0, "debt repaid across two claims");
+        (,, uint128 collateral) = morpho.position(adapter.marketId(), looper);
+        assertEq(collateral, 0);
+        assertEq(auction.claimed(round, looper, allocs[l]), COLLATERAL);
+    }
+
+    function test_walletAndLooperInOneRound() public {
         _fundHolder(holder, 1_000_000e6);
-        IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](2);
-        fills[0] = _walletFill(holder, holderKey, 1_000_000e6, 300, 1_000_000e6);
-        fills[1] = _loopFill(COLLATERAL, 100, COLLATERAL, true);
+        uint256 w = _allocate(holder, 1_000_000e6, 300, address(0));
+        uint256 l = _allocateLoop(100);
+        _open(_fundingForBook());
         uint256 supplyBefore = usd3.totalSupply();
 
-        _sweep(fills);
+        _claim(w, 1_000_000e6, _signPermit(holderKey, holder, 1_000_000e6));
+        vm.prank(looper);
+        morpho.setAuthorization(address(adapter), true);
+        _claim(l, COLLATERAL, "");
 
         assertEq(underlyingAsset.balanceOf(holder), auction.quote(1_000_000e6, 300), "wallet seller paid");
         assertEq(morpho.borrowAssets(params, looper), 0, "looper unwound");
         assertEq(usd3.totalSupply(), supplyBefore - 2_000_000e6, "both redeemed");
     }
 
-    function test_looperBidFillsAcrossSweeps() public {
-        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL / 2, true);
-        _sweep(_one(f));
-        // Second sweep resubmits the same signed authorization; it is already applied, so Morpho rejects it and the
-        // adapter carries on with the authorization in place.
-        vm.roll(block.number + 5);
-        _sweep(_one(f));
-
-        assertEq(morpho.borrowAssets(params, looper), 0, "debt repaid across two sweeps");
-        (,, uint128 collateral) = morpho.position(adapter.marketId(), looper);
-        assertEq(collateral, 0);
-        assertEq(auction.filledShares(looper, 1), COLLATERAL);
-    }
-
-    function test_priorOnChainAuthorizationNeedsNoSignature() public {
-        vm.prank(looper);
-        morpho.setAuthorization(address(adapter), true);
-        (uint256 burned,) = _sweep(_one(_loopFill(COLLATERAL, 200, COLLATERAL, false)));
-        assertEq(burned, COLLATERAL);
-    }
-
     /*//////////////////////////////////////////////////////////////
                                  GUARDS
     //////////////////////////////////////////////////////////////*/
 
-    function test_unauthorizedLooperRevertsTheSweep() public {
-        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL, false);
-        vm.prank(settler);
+    function test_unauthorizedLooperCannotClaim() public {
+        uint256 l = _allocateLoop(200);
+        _open(_fundingForBook());
+        bytes32[] memory proof = _proof(l);
+        vm.prank(looper);
         vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
-        auction.sweep(round, _one(f));
+        auction.claim(round, allocs[l], proof, COLLATERAL, "");
     }
 
     function test_authorizationForAnotherAddressIsIgnored() public {
-        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL, false);
-        f.auth = _signMorphoAuth(looperKey, looper, makeAddr("someoneElse"));
-        vm.prank(settler);
+        uint256 l = _allocateLoop(200);
+        _open(_fundingForBook());
+        bytes memory auth = _signMorphoAuth(looperKey, looper, makeAddr("someoneElse"));
+        bytes32[] memory proof = _proof(l);
+        vm.prank(looper);
         vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
-        auction.sweep(round, _one(f));
+        auction.claim(round, allocs[l], proof, COLLATERAL, auth);
         assertFalse(morpho.isAuthorized(looper, makeAddr("someoneElse")), "not submitted");
     }
 
-    function test_unhealthyPositionRevertsTheSweep() public {
+    function test_unhealthyPositionCannotPartlyClaim() public {
+        uint256 l = _allocateLoop(200);
+        _open(_fundingForBook());
         // Oracle drops 5%: 1M * 0.95 * 91.5% = 869k < 900k debt.
         vm.mockCall(params.oracle, abi.encodeCall(IOracle.price, ()), abi.encode(uint256(0.95e36)));
-        IUSD3RedemptionAuction.Fill memory f = _loopFill(COLLATERAL, 200, COLLATERAL / 10, true);
-        vm.prank(settler);
+        bytes memory auth = _signMorphoAuth(looperKey, looper, address(adapter));
+        bytes32[] memory proof = _proof(l);
+        vm.prank(looper);
         vm.expectRevert(MockMorphoBlue.Unhealthy.selector);
-        auction.sweep(round, _one(f));
+        auction.claim(round, allocs[l], proof, COLLATERAL / 10, auth);
     }
 
     function test_deliverOnlyFromAuctionAndNeverBelowFloor() public {
@@ -190,15 +196,9 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         vm.stopPrank();
     }
 
-    function _loopFill(uint256 bidShares, uint16 discountBps, uint256 fillShares, bool withAuth)
-        internal
-        view
-        returns (IUSD3RedemptionAuction.Fill memory f)
-    {
-        f.bid = _bid(looper, bidShares, discountBps, 1, address(adapter));
-        f.signature = _signBid(looperKey, f.bid);
-        if (withAuth) f.auth = _signMorphoAuth(looperKey, looper, address(adapter));
-        f.shares = fillShares;
+    /// @dev Allocates the looper's whole collateral at `discountBps`, delivered through the adapter.
+    function _allocateLoop(uint16 discountBps) internal returns (uint256) {
+        return _allocate(looper, COLLATERAL, discountBps, address(adapter));
     }
 
     function _signMorphoAuth(uint256 key, address authorizer, address authorized) internal view returns (bytes memory) {

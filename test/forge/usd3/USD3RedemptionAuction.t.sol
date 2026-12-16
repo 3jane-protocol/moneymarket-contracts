@@ -35,16 +35,17 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         assertEq(auction.settler(), settler);
         assertEq(auction.borrower(), origination);
         assertEq(auction.maxDiscountBps(), MAX_DISCOUNT);
+        assertEq(auction.claimPeriod(), CLAIM_PERIOD);
         assertEq(auction.usd3(), address(usd3));
     }
 
     function test_cannotReinitializeProxyOrInitializeImplementation() public {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        USD3RedemptionAuction(address(auction)).initialize(admin, settler, origination, MAX_DISCOUNT);
+        USD3RedemptionAuction(address(auction)).initialize(admin, settler, origination, MAX_DISCOUNT, CLAIM_PERIOD);
 
         USD3RedemptionAuction implementation = new USD3RedemptionAuction(address(usd3), address(underlyingAsset));
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        implementation.initialize(admin, settler, origination, MAX_DISCOUNT);
+        implementation.initialize(admin, settler, origination, MAX_DISCOUNT, CLAIM_PERIOD);
     }
 
     function test_stateLivesInErc7201Namespace() public view {
@@ -56,105 +57,138 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     }
 
     /*//////////////////////////////////////////////////////////////
-                                 SWEEP
+                                 CLAIM
     //////////////////////////////////////////////////////////////*/
 
-    function test_sweepRedeemsUnderPermitAndReturnsSpread() public {
+    function test_claimRedeemsAndReturnsSpread() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        _allocate(bob, 500_000e6, 100, address(0));
+        uint256 funding = _fundingForBook();
+        _open(funding);
+
         uint256 payout = auction.quote(1_000_000e6, 200);
         uint256 repayment = strategy.previewRedeem(1_000_000e6);
         uint256 supplyBefore = usd3.totalSupply();
-        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
         uint256 debtSharesBefore = _originationBorrowShares();
-        assertEq(usd3.allowance(alice, address(auction)), 0, "nothing approved on-chain before the sweep");
 
-        (uint256 burned, uint256 paid) = _sweep(_one(_walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_000e6)));
-
-        assertEq(burned, 1_000_000e6);
-        assertEq(paid, payout);
-        assertEq(usd3.totalSupply(), supplyBefore - burned, "shares burned");
-        assertEq(underlyingAsset.balanceOf(alice), payout, "seller paid NAV less discount");
-        assertEq(
-            settlerBefore - underlyingAsset.balanceOf(settler), repayment, "settler funds exactly the NAV redeemed"
-        );
-        assertLt(_originationBorrowShares(), debtSharesBefore, "repayment applied to the origination debt");
-        assertEq(underlyingAsset.balanceOf(address(auction)), 0, "auction keeps nothing");
-        assertApproxEqAbs(strategy.nav() - strategy.totalAssets(), repayment - payout, 2, "spread returned to USD3");
-        assertEq(auction.filledShares(alice, 1), 1_000_000e6, "fill recorded against the bid");
-    }
-
-    function test_bidFillsAcrossSweepsUpToItsSignedSize() public {
-        // First sweep submits the permit and fills 400k; later sweeps use the allowance left over.
-        IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 400_000e6);
-        _sweep(_one(f));
-        assertEq(auction.filledShares(alice, 1), 400_000e6);
-
-        vm.roll(block.number + 5);
-        f.shares = 600_000e6;
-        _sweep(_one(f));
-        assertEq(auction.filledShares(alice, 1), 1_000_000e6);
-        assertEq(usd3.balanceOf(alice), SHARES - 1_000_000e6, "filled in two sweeps");
-        assertEq(underlyingAsset.balanceOf(alice), auction.quote(1_000_000e6, 200), "paid for the whole bid");
-
-        f.shares = 1;
-        vm.prank(settler);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 0));
-        auction.sweep(round, _one(f));
-    }
-
-    function test_sameBidTwiceInOneSweepCannotExceedItsSize() public {
-        IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](2);
-        fills[0] = _walletFill(alice, aliceKey, 1_000_000e6, 200, 600_000e6);
-        fills[1] = fills[0];
-        vm.prank(settler);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 1));
-        auction.sweep(round, fills);
-    }
-
-    function test_multipleSellersAtTheirOwnDiscounts() public {
-        IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](2);
-        fills[0] = _walletFill(alice, aliceKey, 1_000_000e6, 300, 1_000_000e6);
-        fills[1] = _walletFill(bob, bobKey, 2_000_000e6, 100, 500_000e6);
-
-        (uint256 burned, uint256 paid) = _sweep(fills);
-
-        assertEq(burned, 1_500_000e6);
-        assertEq(underlyingAsset.balanceOf(alice), auction.quote(1_000_000e6, 300));
-        assertEq(underlyingAsset.balanceOf(bob), auction.quote(500_000e6, 100));
-        assertEq(paid, underlyingAsset.balanceOf(alice) + underlyingAsset.balanceOf(bob));
-    }
-
-    function test_existingAllowanceWorksWithoutPermit() public {
-        IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_000e6);
-        f.auth = "";
         vm.prank(alice);
         usd3.approve(address(auction), 1_000_000e6);
+        assertEq(_claim(a, 1_000_000e6, ""), payout);
 
-        (uint256 burned,) = _sweep(_one(f));
-        assertEq(burned, 1_000_000e6);
+        assertEq(usd3.totalSupply(), supplyBefore - 1_000_000e6, "shares burned");
+        assertEq(underlyingAsset.balanceOf(alice), payout, "seller paid NAV less discount");
+        assertLt(_originationBorrowShares(), debtSharesBefore, "repayment applied to the origination debt");
+        assertEq(auction.getRound(round).funding, funding - repayment, "round funding drawn by the NAV redeemed");
+        assertEq(underlyingAsset.balanceOf(address(auction)), auction.reserved(), "only reserved cash remains");
+        assertApproxEqAbs(strategy.nav() - strategy.totalAssets(), repayment - payout, 2, "spread returned to USD3");
+        assertEq(auction.claimed(round, alice, allocs[a]), 1_000_000e6);
     }
 
-    function test_permitSubmittedByAnyoneFirstStillFills() public {
-        IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_000e6);
-        (uint256 deadline, uint8 v, bytes32 r, bytes32 s) = abi.decode(f.auth, (uint256, uint8, bytes32, bytes32));
+    function test_claimWithPermitInOneTransaction() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        _open(_fundingForBook());
+        _claim(a, 1_000_000e6, _signPermit(aliceKey, alice, 1_000_000e6));
+        assertEq(usd3.balanceOf(alice), SHARES - 1_000_000e6);
+    }
+
+    function test_permitSubmittedByAnyoneFirstStillClaims() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        _open(_fundingForBook());
+        bytes memory auth = _signPermit(aliceKey, alice, 1_000_000e6);
+        (uint256 deadline, uint8 v, bytes32 r, bytes32 s) = abi.decode(auth, (uint256, uint8, bytes32, bytes32));
         IERC20Permit(address(usd3)).permit(alice, address(auction), 1_000_000e6, deadline, v, r, s);
 
-        (uint256 burned,) = _sweep(_one(f));
-        assertEq(burned, 1_000_000e6);
+        _claim(a, 1_000_000e6, auth);
+        assertEq(usd3.balanceOf(alice), SHARES - 1_000_000e6);
     }
 
-    function test_movedFundsRevertTheSweep() public {
-        IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_000e6);
+    function test_allocationClaimsInPartsUpToItsSize() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        _open(_fundingForBook());
+        vm.prank(alice);
+        usd3.approve(address(auction), type(uint256).max);
+
+        _claim(a, 400_000e6, "");
+        vm.warp(block.timestamp + 2 days);
+        _claim(a, 600_000e6, "");
+        assertEq(usd3.balanceOf(alice), SHARES - 1_000_000e6);
+
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidClaim.selector);
+        auction.claim(round, allocs[a], _proof(a), 1, "");
+    }
+
+    function test_rejectsClaimsOutsideTheBook() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        _allocate(bob, 500_000e6, 100, address(0));
+        _open(_fundingForBook());
+        vm.prank(alice);
+        usd3.approve(address(auction), type(uint256).max);
+
+        // Bob cannot claim Alice's allocation.
+        vm.prank(bob);
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidProof.selector);
+        auction.claim(round, allocs[a], _proof(a), 1e6, "");
+
+        // Alice cannot improve her terms.
+        IUSD3RedemptionAuction.Allocation memory better = allocs[a];
+        better.discountBps = 0;
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidProof.selector);
+        auction.claim(round, better, _proof(a), 1e6, "");
+
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidClaim.selector);
+        auction.claim(round, allocs[a], _proof(a), 0, "");
+    }
+
+    function test_claimPeriodAndClose() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        uint256 funding = _fundingForBook();
+        _open(funding);
+        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
+
+        vm.expectRevert(IUSD3RedemptionAuction.ClaimPeriodActive.selector);
+        auction.closeRound(round);
+
+        vm.warp(block.timestamp + CLAIM_PERIOD + 1);
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.ClaimPeriodOver.selector);
+        auction.claim(round, allocs[a], _proof(a), 1e6, "");
+
+        auction.closeRound(round);
+        assertEq(underlyingAsset.balanceOf(settler) - settlerBefore, funding, "unused funding back to the settler");
+        assertEq(auction.reserved(), 0);
+        assertEq(underlyingAsset.balanceOf(address(auction)), 0);
+    }
+
+    function test_unopenedRoundRejectsClaims() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.ClaimPeriodOver.selector);
+        auction.claim(round, allocs[a], _proof(a), 1e6, "");
+    }
+
+    function test_movedFundsOnlyFailTheirOwnClaim() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        uint256 b = _allocate(bob, 1_000_000e6, 200, address(0));
+        _open(_fundingForBook());
         vm.prank(alice);
         usd3.transfer(makeAddr("elsewhere"), SHARES);
 
-        vm.prank(settler);
+        vm.prank(alice);
         vm.expectRevert();
-        auction.sweep(round, _one(f));
+        auction.claim(round, allocs[a], _proof(a), 1_000_000e6, "");
+
+        _claim(b, 1_000_000e6, _signPermit(bobKey, bob, 1_000_000e6));
+        assertEq(usd3.balanceOf(bob), SHARES - 1_000_000e6, "others unaffected");
     }
 
     function test_spreadRaisesPriceForHoldersWhoStay() public {
+        uint256 a = _allocate(alice, 2_000_000e6, 500, address(0));
+        _open(_fundingForBook());
         uint256 ppsBefore = strategy.convertToAssets(1e6);
-        _sweep(_one(_walletFill(alice, aliceKey, 2_000_000e6, 500, 2_000_000e6)));
+        _claim(a, 2_000_000e6, _signPermit(aliceKey, alice, 2_000_000e6));
         vm.prank(management);
         strategy.setProfitMaxUnlockTime(0);
         vm.prank(keeper);
@@ -163,100 +197,95 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     }
 
     /*//////////////////////////////////////////////////////////////
-                              FILL CHECKS
+                               OPEN ROUND
     //////////////////////////////////////////////////////////////*/
 
-    function test_rejectsFillsThatDoNotMatchTheirBid() public {
-        IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_000e6);
+    function test_openRoundChecks() public {
+        _allocate(alice, 1_000_000e6, 200, address(0));
+        bytes32 root = _root();
         vm.startPrank(settler);
 
-        IUSD3RedemptionAuction.Fill memory bad = f;
-        bad.signature = _signBid(bobKey, f.bid);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.BadSignature.selector, 0));
-        auction.sweep(round, _one(bad));
+        vm.expectRevert(IUSD3RedemptionAuction.InsufficientFunding.selector);
+        auction.openRound(round, root, 1);
 
-        bad = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_001e6);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 0));
-        auction.sweep(round, _one(bad));
+        underlyingAsset.transfer(address(auction), 2e6);
+        vm.expectRevert(IUSD3RedemptionAuction.RoundNotOver.selector);
+        auction.openRound(uint64(block.timestamp + 1), root, 1e6);
 
-        bad = _walletFill(alice, aliceKey, 1_000_000e6, 200, 0);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidFill.selector, 0));
-        auction.sweep(round, _one(bad));
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidConfig.selector);
+        auction.openRound(round, bytes32(0), 1e6);
 
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.WrongRound.selector, 0));
-        auction.sweep(round - 1, _one(f));
+        auction.openRound(round, root, 1e6);
+        vm.expectRevert(IUSD3RedemptionAuction.RoundAlreadyOpened.selector);
+        auction.openRound(round, root, 1e6);
 
-        vm.expectRevert(IUSD3RedemptionAuction.RoundNotClosed.selector);
-        auction.sweep(uint64(block.timestamp + 1), _one(f));
+        // Funding already reserved for an open round cannot back another.
+        vm.expectRevert(IUSD3RedemptionAuction.InsufficientFunding.selector);
+        auction.openRound(round - 1, root, 2e6);
         vm.stopPrank();
 
-        IUSD3RedemptionAuction.Fill memory deep = _walletFill(alice, aliceKey, 1_000_000e6, MAX_DISCOUNT + 25, 1e6);
-        vm.prank(settler);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.InvalidDiscount.selector, 0));
-        auction.sweep(round, _one(deep));
+        assertEq(auction.getRound(round).deadline, block.timestamp + CLAIM_PERIOD);
     }
 
-    function test_spentPermitNonceDropsTheBid() public {
-        IUSD3RedemptionAuction.Fill memory f = _walletFill(alice, aliceKey, 1_000_000e6, 200, 1_000_000e6);
-        // Alice cancels on her own: any other USD3 permit spends the nonce the held permit was signed against.
-        bytes memory other = _signPermit(aliceKey, alice, 1);
-        (uint256 deadline, uint8 v, bytes32 r, bytes32 s) = abi.decode(other, (uint256, uint8, bytes32, bytes32));
-        IERC20Permit(address(usd3)).permit(alice, address(auction), 1, deadline, v, r, s);
+    function test_claimBeyondRoundFundingReverts() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        _open(strategy.previewRedeem(500_000e6));
+        vm.prank(alice);
+        usd3.approve(address(auction), type(uint256).max);
+        _claim(a, 500_000e6, "");
 
-        vm.prank(settler);
-        vm.expectRevert();
-        auction.sweep(round, _one(f));
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.InsufficientFunding.selector);
+        auction.claim(round, allocs[a], _proof(a), 1e6, "");
     }
 
     /*//////////////////////////////////////////////////////////////
                            REDEMPTION SOURCES
     //////////////////////////////////////////////////////////////*/
 
-    function _sourceFill(MockRedemptionSource source) internal returns (IUSD3RedemptionAuction.Fill memory f) {
-        vm.prank(alice);
-        usd3.transfer(address(source), 1_000_000e6);
-        f.bid = _bid(bob, 1_000_000e6, 200, 7, address(source));
-        f.signature = _signBid(bobKey, f.bid);
-        f.auth = hex"c0ffee";
-        f.shares = 1_000_000e6;
-    }
-
-    function test_sourceDeliversAndSellerIsPaidThroughIt() public {
-        MockRedemptionSource source = new MockRedemptionSource(usd3, IERC20(address(underlyingAsset)));
+    function _listedSource() internal returns (MockRedemptionSource source) {
+        source = new MockRedemptionSource(usd3, IERC20(address(underlyingAsset)));
         vm.prank(admin);
         auction.setSource(address(source), true);
-        IUSD3RedemptionAuction.Fill memory f = _sourceFill(source);
+        vm.prank(alice);
+        usd3.transfer(address(source), 1_000_000e6);
+    }
+
+    function test_sourceDeliversAndOwnerIsPaidThroughIt() public {
+        MockRedemptionSource source = _listedSource();
+        uint256 b = _allocate(bob, 1_000_000e6, 200, address(source));
+        uint256 funding = _fundingForBook();
+        _open(funding);
         uint256 payout = auction.quote(1_000_000e6, 200);
         uint256 repayment = strategy.previewRedeem(1_000_000e6);
-        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
 
-        _sweep(_one(f));
+        _claim(b, 1_000_000e6, hex"c0ffee");
 
-        assertEq(underlyingAsset.balanceOf(bob), payout, "payout reached the seller via the source");
-        assertEq(settlerBefore - underlyingAsset.balanceOf(settler), repayment, "fronted payout refunded");
+        assertEq(underlyingAsset.balanceOf(bob), payout, "payout reached the owner via the source");
+        assertEq(auction.getRound(round).funding, funding - repayment, "fronted payout came back");
         assertEq(source.lastAuth(), hex"c0ffee", "auth passed through");
         assertEq(underlyingAsset.allowance(address(auction), address(source)), 0, "approval revoked");
     }
 
     function test_shortDeliveryReverts() public {
-        MockRedemptionSource source = new MockRedemptionSource(usd3, IERC20(address(underlyingAsset)));
-        vm.prank(admin);
-        auction.setSource(address(source), true);
+        MockRedemptionSource source = _listedSource();
         source.setShort(true);
-        IUSD3RedemptionAuction.Fill memory f = _sourceFill(source);
+        uint256 b = _allocate(bob, 1_000_000e6, 200, address(source));
+        _open(_fundingForBook());
 
-        vm.prank(settler);
+        vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.ShortDelivery.selector, address(source)));
-        auction.sweep(round, _one(f));
+        auction.claim(round, allocs[b], _proof(b), 1_000_000e6, "");
     }
 
     function test_unlistedSourceIsRejected() public {
         MockRedemptionSource source = new MockRedemptionSource(usd3, IERC20(address(underlyingAsset)));
-        IUSD3RedemptionAuction.Fill memory f = _sourceFill(source);
+        uint256 b = _allocate(bob, 1_000_000e6, 200, address(source));
+        _open(_fundingForBook());
 
-        vm.prank(settler);
-        vm.expectRevert(abi.encodeWithSelector(IUSD3RedemptionAuction.UnknownSource.selector, 0));
-        auction.sweep(round, _one(f));
+        vm.prank(bob);
+        vm.expectRevert(IUSD3RedemptionAuction.UnknownSource.selector);
+        auction.claim(round, allocs[b], _proof(b), 1_000_000e6, "");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -264,15 +293,25 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     //////////////////////////////////////////////////////////////*/
 
     function test_revertsWhileLossIsPending() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, address(0));
+        _open(_fundingForBook());
         vm.mockCall(address(strategy), abi.encodeWithSignature("nav()"), abi.encode(uint256(0)));
-        vm.prank(settler);
+        vm.prank(alice);
         vm.expectRevert(IUSD3RedemptionAuction.PendingLoss.selector);
-        auction.sweep(round, new IUSD3RedemptionAuction.Fill[](0));
+        auction.claim(round, allocs[a], _proof(a), 1e6, "");
+    }
+
+    function test_rejectsDiscountAboveMax() public {
+        uint256 a = _allocate(alice, 1_000_000e6, MAX_DISCOUNT + 1, address(0));
+        _open(_fundingForBook());
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidDiscount.selector);
+        auction.claim(round, allocs[a], _proof(a), 1e6, "");
     }
 
     function test_accessControl() public {
         vm.expectRevert(IUSD3RedemptionAuction.NotSettler.selector);
-        auction.sweep(round, new IUSD3RedemptionAuction.Fill[](0));
+        auction.openRound(round, bytes32(uint256(1)), 0);
 
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.setBorrower(alice);
@@ -281,15 +320,19 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.setSource(alice, true);
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
+        auction.setClaimPeriod(1 days);
+        vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.transferOwnership(alice);
 
         vm.startPrank(admin);
         auction.setBorrower(bob);
         auction.setSource(bob, true);
+        auction.setClaimPeriod(3 days);
         auction.transferOwnership(bob);
         vm.stopPrank();
         assertEq(auction.borrower(), bob);
         assertTrue(auction.isSource(bob));
+        assertEq(auction.claimPeriod(), 3 days);
         assertEq(auction.owner(), bob);
     }
 
@@ -298,18 +341,21 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     //////////////////////////////////////////////////////////////*/
 
     function testFuzz_cashConservation(uint96 s0, uint96 s1, uint16 d0, uint16 d1) public {
-        IUSD3RedemptionAuction.Fill[] memory fills = new IUSD3RedemptionAuction.Fill[](2);
-        fills[0] = _walletFill(alice, aliceKey, SHARES, uint16(bound(d0, 0, MAX_DISCOUNT)), bound(s0, 1, 2_000_000e6));
-        fills[1] = _walletFill(bob, bobKey, SHARES, uint16(bound(d1, 0, MAX_DISCOUNT)), bound(s1, 1, 2_000_000e6));
-        uint256 settlerBefore = underlyingAsset.balanceOf(settler);
+        uint256 shares0 = bound(s0, 1e6, 2_000_000e6);
+        uint256 shares1 = bound(s1, 1e6, 2_000_000e6);
+        uint256 a = _allocate(alice, shares0, uint16(bound(d0, 0, MAX_DISCOUNT)), address(0));
+        uint256 b = _allocate(bob, shares1, uint16(bound(d1, 0, MAX_DISCOUNT)), address(0));
+        uint256 funding = _fundingForBook();
+        _open(funding);
         uint256 supplyBefore = usd3.totalSupply();
 
-        (uint256 burned, uint256 paid) = _sweep(fills);
-        uint256 repaid = settlerBefore - underlyingAsset.balanceOf(settler);
+        uint256 paid = _claim(a, shares0, _signPermit(aliceKey, alice, shares0));
+        paid += _claim(b, shares1, _signPermit(bobKey, bob, shares1));
 
-        assertLe(paid, repaid, "sellers never receive more than NAV");
-        assertEq(usd3.totalSupply(), supplyBefore - burned);
-        assertEq(underlyingAsset.balanceOf(address(auction)), 0);
+        uint256 used = funding - auction.getRound(round).funding;
+        assertLe(paid, used, "sellers never receive more than NAV");
+        assertEq(usd3.totalSupply(), supplyBefore - shares0 - shares1);
+        assertEq(underlyingAsset.balanceOf(address(auction)), auction.reserved(), "auction holds only reserved cash");
         assertEq(underlyingAsset.balanceOf(alice) + underlyingAsset.balanceOf(bob), paid);
     }
 }
