@@ -100,7 +100,7 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         _claim(l, COLLATERAL / 2, auth);
         // The second claim resubmits the same signed authorization; it is already applied, so Morpho rejects it and
         // the adapter carries on with the authorization in place.
-        vm.warp(block.timestamp + 1 days);
+        vm.warp(block.timestamp + 12 hours);
         _claim(l, COLLATERAL / 2, auth);
 
         assertEq(morpho.borrowAssets(params, looper), 0, "debt repaid across two claims");

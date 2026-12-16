@@ -32,7 +32,7 @@ abstract contract RedemptionAuctionFixture is Setup {
     uint256 internal constant SHARES = 4_000_000e6;
     uint256 internal constant ORIGINATION_DEBT = 10_000_000e6;
     uint16 internal constant MAX_DISCOUNT = 1_000;
-    uint64 internal constant CLAIM_PERIOD = 7 days;
+    uint64 internal constant CLAIM_PERIOD = 1 days;
 
     uint64 internal round;
 

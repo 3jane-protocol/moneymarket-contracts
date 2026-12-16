@@ -110,7 +110,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         usd3.approve(address(auction), type(uint256).max);
 
         _claim(a, 400_000e6, "");
-        vm.warp(block.timestamp + 2 days);
+        vm.warp(block.timestamp + 12 hours);
         _claim(a, 600_000e6, "");
         assertEq(usd3.balanceOf(alice), SHARES - 1_000_000e6);
 
