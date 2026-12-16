@@ -105,6 +105,13 @@ contract USD3 is BaseHooksUpgradeable {
     /// @notice Fenced capital-call cash in USDC asset units.
     uint256 public ringFencedLiquidity;
 
+    /// @notice The redemption auction: the only account that may redeem against `auctionReservedLiquidity`.
+    address public redemptionAuction;
+
+    /// @notice Cash reserved for redemption-auction claims, in USDC asset units, maintained by the auction. Excluded
+    /// from every other owner's withdraw limit, and the most the auction itself may withdraw.
+    uint256 public auctionReservedLiquidity;
+
     /*//////////////////////////////////////////////////////////////
                             EVENTS
     //////////////////////////////////////////////////////////////*/
@@ -113,6 +120,7 @@ contract USD3 is BaseHooksUpgradeable {
     event RingFenceConduitUpdated(address indexed conduit, bool enabled);
     event RingFencedLiquidityIncreased(address indexed conduit, uint256 assets, uint256 newTotal);
     event RingFenceReleased(uint256 assets, uint256 newTotal);
+    event RedemptionAuctionUpdated(address indexed auction);
     event MinDepositUpdated(uint256 newMinDeposit);
     event TrancheShareSynced(uint256 trancheShare);
     event RebalanceDeferred(uint256 waUSDCAmount);
@@ -460,7 +468,7 @@ contract USD3 is BaseHooksUpgradeable {
     /// geometrically toward the nominal floor. The nominal floor is the hard ring-fence and should be set alongside
     /// the bps floor whenever a fixed asset amount must remain reserved.
     /// @return Maximum amount that can be withdrawn
-    function availableWithdrawLimit(address) public view override returns (uint256) {
+    function availableWithdrawLimit(address _owner) public view override returns (uint256) {
         // Get available liquidity first
         uint256 idleAsset = asset.balanceOf(address(this));
         uint256 totalAssets = TokenizedStrategy.totalAssets();
@@ -506,6 +514,10 @@ contract USD3 is BaseHooksUpgradeable {
 
         // The fence reserves realized cash liquidity; nominal and bps floors reserve against totalAssets below.
         availableLiquidity = Math.saturatingSub(availableLiquidity, ringFencedLiquidity);
+        // The auction reserve is cash only the redemption auction may take; everyone else is limited to the rest.
+        availableLiquidity = _owner == redemptionAuction
+            ? Math.min(availableLiquidity, auctionReservedLiquidity)
+            : Math.saturatingSub(availableLiquidity, auctionReservedLiquidity);
 
         IProtocolConfig config = _protocolConfig();
         uint256 nominalFloor = config.config(ProtocolConfigLib.USD3_REDEMPTION_FLOOR);
@@ -635,7 +647,7 @@ contract USD3 is BaseHooksUpgradeable {
                 }
 
                 if (sharesToBurn > 0) {
-                    _burnSharesFromSusd3(sharesToBurn);
+                    _burnShares(sUSD3, sharesToBurn);
                 }
             }
         }
@@ -658,21 +670,22 @@ contract USD3 is BaseHooksUpgradeable {
     //////////////////////////////////////////////////////////////*/
 
     /**
-     * @dev Directly burn shares from sUSD3's balance using storage manipulation
+     * @dev Directly burn shares from `from`'s balance using storage manipulation
      *
      * IMPORTANT: Direct storage manipulation is necessary here because TokenizedStrategy
      * does not expose a public burn function. The only ways to burn shares in
      * TokenizedStrategy are through withdraw/redeem (which require asset transfers)
      * or internal profit/loss accounting. Since we need to burn sUSD3's shares
      * without triggering asset transfers, direct storage manipulation is the only
-     * viable approach.
+     * viable approach. Used for sUSD3 loss absorption and for the discount share of a redemption-auction claim.
      *
-     * @param amount Number of shares to burn from sUSD3
+     * @param from Holder whose shares are burned
+     * @param amount Number of shares to burn
      */
-    function _burnSharesFromSusd3(uint256 amount) internal {
+    function _burnShares(address from, uint256 amount) internal {
         // Calculate storage slots using the library
         bytes32 totalSupplySlot = TokenizedStrategyStorageLib.totalSupplySlot();
-        bytes32 balanceSlot = TokenizedStrategyStorageLib.balancesSlot(sUSD3);
+        bytes32 balanceSlot = TokenizedStrategyStorageLib.balancesSlot(from);
 
         // Read current values
         uint256 currentBalance;
@@ -695,7 +708,7 @@ contract USD3 is BaseHooksUpgradeable {
         }
 
         // Emit Transfer event to address(0) for transparency
-        emit IERC20.Transfer(sUSD3, address(0), actualBurn);
+        emit IERC20.Transfer(from, address(0), actualBurn);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -803,6 +816,30 @@ contract USD3 is BaseHooksUpgradeable {
     }
 
     /**
+     * @notice Set the redemption auction, the only account that may redeem against the auction reserve.
+     * @dev Changing it leaves `auctionReservedLiquidity` in place for the new auction. Management can clear the
+     * reserve by setting itself as the auction and calling `auctionUpdate(0, 0)`.
+     */
+    function setRedemptionAuction(address _auction) external onlyManagement {
+        redemptionAuction = _auction;
+        emit RedemptionAuctionUpdated(_auction);
+    }
+
+    /**
+     * @notice Redemption-auction bookkeeping. Auction only. Sets the cash reserved for its claims and burns
+     * `_sharesToBurn` of its own USD3 with no assets paid out.
+     * @dev The auction raises the reserve in the transaction that repays cash into the market, so the cash is reserved
+     * before anyone else can withdraw it. A claim withdraws the seller's payout (NAV less their discount), lowers the
+     * reserve by it and burns the rest of the seller's shares here, so the discount stays in USD3 and raises the price
+     * per share for everyone who remains.
+     */
+    function auctionUpdate(uint256 _reserve, uint256 _sharesToBurn) external {
+        require(msg.sender == redemptionAuction, "!auction");
+        auctionReservedLiquidity = _reserve;
+        if (_sharesToBurn > 0) _burnShares(msg.sender, _sharesToBurn);
+    }
+
+    /**
      * @notice Set minimum deposit amount
      * @param _minDeposit Minimum amount required for deposits
      */
@@ -880,5 +917,5 @@ contract USD3 is BaseHooksUpgradeable {
      * variables without shifting down storage in the inheritance chain.
      * See https://docs.openzeppelin.com/contracts/4.x/upgradeable#storage_gaps
      */
-    uint256[37] private __gap;
+    uint256[35] private __gap;
 }

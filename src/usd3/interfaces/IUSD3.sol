@@ -16,6 +16,7 @@ interface IUSD3 is IStrategy {
     event RingFenceReleased(uint256 assets, uint256 newTotal);
     event MinDepositUpdated(uint256 newMinDeposit);
     event TrancheShareSynced(uint256 trancheShare);
+    event RedemptionAuctionUpdated(address indexed auction);
 
     /*//////////////////////////////////////////////////////////////
                         VIEW FUNCTIONS
@@ -35,6 +36,8 @@ interface IUSD3 is IStrategy {
     function ringFenceConduit(address conduit) external view returns (bool);
     function ringFencedLiquidity() external view returns (uint256);
     function minDeposit() external view returns (uint256);
+    function redemptionAuction() external view returns (address);
+    function auctionReservedLiquidity() external view returns (uint256);
 
     /*//////////////////////////////////////////////////////////////
                     MANAGEMENT FUNCTIONS
@@ -45,6 +48,13 @@ interface IUSD3 is IStrategy {
     function setRingFenceConduit(address _conduit, bool _enabled) external;
     function releaseRingFence(uint256 _assets) external;
     function setMinDeposit(uint256 _minDeposit) external;
+    function setRedemptionAuction(address _auction) external;
+
+    /*//////////////////////////////////////////////////////////////
+                    REDEMPTION AUCTION FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
+
+    function auctionUpdate(uint256 _reserve, uint256 _sharesToBurn) external;
 
     /*//////////////////////////////////////////////////////////////
                         KEEPER FUNCTIONS
