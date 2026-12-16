@@ -4,26 +4,44 @@ pragma solidity >=0.8.22 <0.9.0;
 /// @title IUSD3RedemptionAuction
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
-/// @notice The protocol's blind, discount-to-NAV redemption queue for USD3. Holders sign a bid off-chain (shares and
-/// discount for one round); it approves nothing and is never sent on-chain. After the round's cutoff 3Jane allocates
-/// (deepest discount first, pro-rata at the margin), its managers send the round's repayment USDC to this contract,
-/// and the settler opens the round with a Merkle root of the winning allocations. During the claim period each winner
-/// claims: their shares are taken, the repayment for them is applied to the origination account's MorphoCredit debt,
-/// the shares are redeemed from USD3 in the same transaction and burned, the winner is paid NAV at claim time less
-/// their own discount, and the difference goes back to USD3. After the period, unused funding goes back to the settler.
-/// @dev Leaves follow OpenZeppelin's StandardMerkleTree:
-/// `keccak256(bytes.concat(keccak256(abi.encode(round, owner, shares, discountBps, source))))` with types
-/// `(uint64, address, uint256, uint16, address)`. The book and tree are published so each holder can check their
-/// allocation against their signed bid.
+/// @notice The protocol's blind, discount-to-NAV redemption queue for USD3. Holders sign an EIP-712 bid off-chain
+/// (shares and discount for one round); it approves nothing and is not sent on-chain until they claim. After the
+/// round's cutoff 3Jane allocates (deepest discount first, pro-rata at the margin), its managers send the round's
+/// repayment USDC to this contract, and the settler opens the round with a Merkle root of the winning allocations.
+/// During the claim period each winner claims with their signed bid and its allocation: their shares are taken, the
+/// repayment for them is applied to the origination account's MorphoCredit debt, the shares are redeemed from USD3 in
+/// the same transaction and burned, the winner is paid NAV at claim time less the discount they signed, and the
+/// difference goes back to USD3. After the period, unused funding goes back to the settler.
+/// @dev A claim must carry the owner's signature over the bid (ECDSA, or ERC-1271 for contract wallets such as Safes),
+/// so the root cannot give anyone terms they did not sign: the discount, source and round come from the signed bid, and
+/// at most the signed shares are ever redeemed against it. Leaves follow OpenZeppelin's StandardMerkleTree:
+/// `keccak256(bytes.concat(keccak256(abi.encode(round, owner, allocated, discountBps, source))))` with types
+/// `(uint64, address, uint256, uint16, address)`. The book and tree are published so a holder left out can prove their
+/// bid with its signature.
 interface IUSD3RedemptionAuction {
-    /// @notice A winning allocation, one leaf of the round's root.
-    /// @param shares Most USD3 shares the owner may redeem.
-    /// @param discountBps Discount to NAV the owner bid, in basis points.
-    /// @param source Zero for USD3 in the owner's wallet, otherwise the allowlisted source that delivers it.
-    struct Allocation {
+    /// @notice A holder's offer, signed off-chain as EIP-712 `Bid(address owner,uint256 shares,uint16 discountBps,
+    /// uint64 round,address source)` with `owner` the holder.
+    /// @param shares Most USD3 shares the holder will sell.
+    /// @param discountBps Discount to NAV the holder accepts, in basis points.
+    /// @param round The round (its cutoff timestamp) the bid is for.
+    /// @param source Zero for USD3 in the holder's wallet, otherwise the allowlisted source that delivers it.
+    struct Bid {
         uint256 shares;
         uint16 discountBps;
+        uint64 round;
         address source;
+    }
+
+    /// @notice What a winner submits to claim.
+    /// @param bid The caller's bid.
+    /// @param signature The caller's signature over `bid`.
+    /// @param allocated Shares 3Jane allocated to the bid, at most `bid.shares`; part of the leaf.
+    /// @param proof Merkle proof of the leaf in the round's root.
+    struct Claim {
+        Bid bid;
+        bytes signature;
+        uint256 allocated;
+        bytes32[] proof;
     }
 
     /// @param root Merkle root of the round's allocations; zero until the round is opened.
@@ -66,6 +84,7 @@ interface IUSD3RedemptionAuction {
     error InsufficientFunding();
     error ClaimPeriodOver();
     error ClaimPeriodActive();
+    error BadSignature();
     error InvalidProof();
     error InvalidDiscount();
     error InvalidClaim();
@@ -79,18 +98,12 @@ interface IUSD3RedemptionAuction {
     /// round at least that far above the NAV allocated.
     function openRound(uint64 round, bytes32 root, uint256 funding) external;
 
-    /// @notice Redeem up to the caller's allocation in `round` at NAV less the allocation's discount.
+    /// @notice Redeem up to the caller's allocation at NAV less the discount they signed.
     /// @param shares Shares to redeem now; an allocation may be claimed in several calls, up to its size in total.
     /// @param auth For a wallet allocation, an optional USD3 permit for `shares` as `abi.encode(deadline, v, r, s)`,
     /// or empty to use an existing allowance. For a source allocation, passed to the source.
     /// @return payout USDC paid for the shares, to the caller or through the source.
-    function claim(
-        uint64 round,
-        Allocation calldata allocation,
-        bytes32[] calldata proof,
-        uint256 shares,
-        bytes calldata auth
-    ) external returns (uint256 payout);
+    function claim(Claim calldata c, uint256 shares, bytes calldata auth) external returns (uint256 payout);
 
     /// @notice After the claim period, return the round's unused funding to the settler.
     function closeRound(uint64 round) external;
@@ -105,8 +118,10 @@ interface IUSD3RedemptionAuction {
     /// @notice USDC paid for `shares` at `discountBps` below current NAV.
     function quote(uint256 shares, uint16 discountBps) external view returns (uint256);
     function getRound(uint64 round) external view returns (Round memory);
-    /// @notice Shares claimed so far against `owner`'s `allocation` in `round`.
-    function claimed(uint64 round, address owner, Allocation calldata allocation) external view returns (uint256);
+    /// @notice The EIP-712 digest `owner` signs for `bid`.
+    function hashBid(address owner, Bid calldata bid) external view returns (bytes32);
+    /// @notice Shares redeemed so far against `owner`'s `bid`.
+    function claimed(address owner, Bid calldata bid) external view returns (uint256);
     /// @notice USDC reserved across all rounds not yet closed.
     function reserved() external view returns (uint256);
     function usd3() external view returns (address);

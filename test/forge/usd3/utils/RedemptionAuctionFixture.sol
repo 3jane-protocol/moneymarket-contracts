@@ -90,16 +90,43 @@ abstract contract RedemptionAuctionFixture is Setup {
     //////////////////////////////////////////////////////////////*/
 
     address[] internal allocOwners;
-    IUSD3RedemptionAuction.Allocation[] internal allocs;
+    IUSD3RedemptionAuction.Bid[] internal bids;
+    bytes[] internal sigs;
+    uint256[] internal allocated;
 
-    /// @dev Adds a winning allocation to the current round's book; returns its index.
-    function _allocate(address holder, uint256 shares, uint16 discountBps, address source)
+    /// @dev Signs a bid for the whole of `shares` and allocates all of it; returns its index in the book.
+    function _allocate(address holder, uint256 key, uint256 shares, uint16 discountBps, address source)
         internal
-        returns (uint256 index)
+        returns (uint256)
+    {
+        return _allocatePart(holder, key, shares, shares, discountBps, source);
+    }
+
+    /// @dev Signs a bid for `bidShares` and allocates `allocShares` of it; returns its index in the book.
+    function _allocatePart(
+        address holder,
+        uint256 key,
+        uint256 bidShares,
+        uint256 allocShares,
+        uint16 discountBps,
+        address source
+    ) internal returns (uint256) {
+        IUSD3RedemptionAuction.Bid memory bid = IUSD3RedemptionAuction.Bid({
+            shares: bidShares, discountBps: discountBps, round: round, source: source
+        });
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(key, auction.hashBid(holder, bid));
+        return _addLeaf(holder, bid, abi.encodePacked(r, s_, v), allocShares);
+    }
+
+    function _addLeaf(address holder, IUSD3RedemptionAuction.Bid memory bid, bytes memory sig, uint256 allocShares)
+        internal
+        returns (uint256)
     {
         allocOwners.push(holder);
-        allocs.push(IUSD3RedemptionAuction.Allocation({shares: shares, discountBps: discountBps, source: source}));
-        return allocs.length - 1;
+        bids.push(bid);
+        sigs.push(sig);
+        allocated.push(allocShares);
+        return bids.length - 1;
     }
 
     /// @dev Managers send `funding` to the auction, then the settler opens the round with the book's root.
@@ -112,27 +139,35 @@ abstract contract RedemptionAuctionFixture is Setup {
 
     /// @dev Funding equal to the NAV of every allocation, plus the payout headroom source claims need.
     function _fundingForBook() internal view returns (uint256 funding) {
-        for (uint256 i; i < allocs.length; ++i) {
-            funding += strategy.previewRedeem(allocs[i].shares);
-            if (allocs[i].source != address(0)) funding += auction.quote(allocs[i].shares, allocs[i].discountBps);
+        for (uint256 i; i < bids.length; ++i) {
+            funding += strategy.previewRedeem(allocated[i]);
+            if (bids[i].source != address(0)) funding += auction.quote(allocated[i], bids[i].discountBps);
         }
     }
 
+    /// @dev The claim the book's `index` entry submits. Pure book data, so it can be built after `vm.prank`.
+    function _c(uint256 index) internal view returns (IUSD3RedemptionAuction.Claim memory) {
+        return IUSD3RedemptionAuction.Claim({
+            bid: bids[index], signature: sigs[index], allocated: allocated[index], proof: _proof(index)
+        });
+    }
+
     function _claim(uint256 index, uint256 shares, bytes memory auth) internal returns (uint256 payout) {
+        IUSD3RedemptionAuction.Claim memory c = _c(index);
         vm.prank(allocOwners[index]);
-        payout = auction.claim(round, allocs[index], _proof(index), shares, auth);
+        payout = auction.claim(c, shares, auth);
     }
 
     function _leaf(uint256 i) internal view returns (bytes32) {
         return keccak256(
             bytes.concat(
-                keccak256(abi.encode(round, allocOwners[i], allocs[i].shares, allocs[i].discountBps, allocs[i].source))
+                keccak256(abi.encode(bids[i].round, allocOwners[i], allocated[i], bids[i].discountBps, bids[i].source))
             )
         );
     }
 
     function _layer0() internal view returns (bytes32[] memory layer) {
-        layer = new bytes32[](allocs.length);
+        layer = new bytes32[](bids.length);
         for (uint256 i; i < layer.length; ++i) {
             layer[i] = _leaf(i);
         }

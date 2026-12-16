@@ -3,6 +3,7 @@ pragma solidity ^0.8.18;
 
 import {RedemptionAuctionFixture} from "./utils/RedemptionAuctionFixture.sol";
 import {USD3MorphoLoopAdapter} from "../../../src/usd3/USD3MorphoLoopAdapter.sol";
+import {IUSD3RedemptionAuction} from "../../../src/usd3/interfaces/IUSD3RedemptionAuction.sol";
 import {IUSD3MorphoLoopAdapter} from "../../../src/usd3/interfaces/IUSD3MorphoLoopAdapter.sol";
 import {IMorphoBlueMarket} from "../../../src/usd3/interfaces/IMorphoBlueMarket.sol";
 import {IOracle} from "../../../src/interfaces/IOracle.sol";
@@ -105,12 +106,12 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         assertEq(morpho.borrowAssets(params, looper), 0, "debt repaid across two claims");
         (,, uint128 collateral) = morpho.position(adapter.marketId(), looper);
         assertEq(collateral, 0);
-        assertEq(auction.claimed(round, looper, allocs[l]), COLLATERAL);
+        assertEq(auction.claimed(looper, bids[l]), COLLATERAL);
     }
 
     function test_walletAndLooperInOneRound() public {
         _fundHolder(holder, 1_000_000e6);
-        uint256 w = _allocate(holder, 1_000_000e6, 300, address(0));
+        uint256 w = _allocate(holder, holderKey, 1_000_000e6, 300, address(0));
         uint256 l = _allocateLoop(100);
         _open(_fundingForBook());
         uint256 supplyBefore = usd3.totalSupply();
@@ -132,20 +133,20 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
     function test_unauthorizedLooperCannotClaim() public {
         uint256 l = _allocateLoop(200);
         _open(_fundingForBook());
-        bytes32[] memory proof = _proof(l);
+        IUSD3RedemptionAuction.Claim memory c = _c(l);
         vm.prank(looper);
         vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
-        auction.claim(round, allocs[l], proof, COLLATERAL, "");
+        auction.claim(c, COLLATERAL, "");
     }
 
     function test_authorizationForAnotherAddressIsIgnored() public {
         uint256 l = _allocateLoop(200);
         _open(_fundingForBook());
         bytes memory auth = _signMorphoAuth(looperKey, looper, makeAddr("someoneElse"));
-        bytes32[] memory proof = _proof(l);
+        IUSD3RedemptionAuction.Claim memory c = _c(l);
         vm.prank(looper);
         vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
-        auction.claim(round, allocs[l], proof, COLLATERAL, auth);
+        auction.claim(c, COLLATERAL, auth);
         assertFalse(morpho.isAuthorized(looper, makeAddr("someoneElse")), "not submitted");
     }
 
@@ -155,10 +156,10 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
         // Oracle drops 5%: 1M * 0.95 * 91.5% = 869k < 900k debt.
         vm.mockCall(params.oracle, abi.encodeCall(IOracle.price, ()), abi.encode(uint256(0.95e36)));
         bytes memory auth = _signMorphoAuth(looperKey, looper, address(adapter));
-        bytes32[] memory proof = _proof(l);
+        IUSD3RedemptionAuction.Claim memory c = _c(l);
         vm.prank(looper);
         vm.expectRevert(MockMorphoBlue.Unhealthy.selector);
-        auction.claim(round, allocs[l], proof, COLLATERAL / 10, auth);
+        auction.claim(c, COLLATERAL / 10, auth);
     }
 
     function test_deliverOnlyFromAuctionAndNeverBelowFloor() public {
@@ -198,7 +199,7 @@ contract USD3MorphoLoopAdapterTest is RedemptionAuctionFixture {
 
     /// @dev Allocates the looper's whole collateral at `discountBps`, delivered through the adapter.
     function _allocateLoop(uint16 discountBps) internal returns (uint256) {
-        return _allocate(looper, COLLATERAL, discountBps, address(adapter));
+        return _allocate(looper, looperKey, COLLATERAL, discountBps, address(adapter));
     }
 
     function _signMorphoAuth(uint256 key, address authorizer, address authorized) internal view returns (bytes memory) {

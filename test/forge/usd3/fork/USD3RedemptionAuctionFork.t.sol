@@ -116,9 +116,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         (address alice, uint256 aliceKey) = makeAddrAndKey("usd3-redemption-fork-alice");
         deal(USD3_PROXY, alice, HOLDING, true);
 
-        IUSD3RedemptionAuction.Allocation memory a =
-            IUSD3RedemptionAuction.Allocation({shares: HOLDING, discountBps: 200, source: address(0)});
-        bytes32[] memory proof = _openWith(alice, a);
+        IUSD3RedemptionAuction.Claim memory c = _openWith(alice, aliceKey, address(0));
 
         uint256 payout = auction.quote(HOLDING, 200);
         uint256 repayment = vault.previewRedeem(HOLDING);
@@ -127,7 +125,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
 
         bytes memory permit = _signPermit(aliceKey, alice, HOLDING);
         vm.prank(alice);
-        auction.claim(round, a, proof, HOLDING, permit);
+        auction.claim(c, HOLDING, permit);
 
         assertEq(usdc().balanceOf(alice), payout, "alice paid NAV less her discount");
         assertEq(usd3.balanceOf(alice), 0, "alice delivered under her permit");
@@ -157,15 +155,13 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         morpho.borrow(p, auction.quote(HOLDING, 0) * 90 / 100, 0, looper, looper);
         vm.stopPrank();
 
-        IUSD3RedemptionAuction.Allocation memory a =
-            IUSD3RedemptionAuction.Allocation({shares: HOLDING, discountBps: 200, source: address(adapter)});
-        bytes32[] memory proof = _openWith(looper, a);
+        IUSD3RedemptionAuction.Claim memory c = _openWith(looper, looperKey, address(adapter));
         bytes memory auth = _signMorphoAuth(morpho, looperKey, looper);
         uint256 proceeds = auction.quote(HOLDING, 200);
         uint256 supplyBefore = usd3.totalSupply();
 
         vm.prank(looper);
-        auction.claim(round, a, proof, HOLDING, auth);
+        auction.claim(c, HOLDING, auth);
 
         (, uint128 borrowShares, uint128 collateral) = morpho.position(USD3_USDC_MARKET, looper);
         assertEq(borrowShares, 0, "debt repaid");
@@ -178,26 +174,31 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
                                 HELPERS
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Opens the round with a two-leaf book (the allocation plus another winner's), funded with its NAV plus
-    /// payout headroom, and returns the allocation's proof.
-    function _openWith(address owner, IUSD3RedemptionAuction.Allocation memory a)
+    /// @dev `owner` signs a bid for HOLDING at 2%; the round opens with a two-leaf book (that bid fully allocated
+    /// plus another winner's), funded with its NAV plus payout headroom. Returns the claim `owner` submits.
+    function _openWith(address owner, uint256 key, address source)
         internal
-        returns (bytes32[] memory proof)
+        returns (IUSD3RedemptionAuction.Claim memory c)
     {
-        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(round, owner, a.shares, a.discountBps, a.source))));
+        c.bid = IUSD3RedemptionAuction.Bid({shares: HOLDING, discountBps: 200, round: round, source: source});
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(key, auction.hashBid(owner, c.bid));
+        c.signature = abi.encodePacked(r, s_, v);
+        c.allocated = HOLDING;
+
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(round, owner, HOLDING, uint16(200), source))));
         bytes32 other = keccak256(
             bytes.concat(keccak256(abi.encode(round, makeAddr("otherWinner"), uint256(1e6), uint16(100), address(0))))
         );
         bytes32 root =
             leaf < other ? keccak256(abi.encodePacked(leaf, other)) : keccak256(abi.encodePacked(other, leaf));
-        uint256 funding = vault.previewRedeem(a.shares) + auction.quote(a.shares, a.discountBps);
+        uint256 funding = vault.previewRedeem(HOLDING) + auction.quote(HOLDING, 200);
 
         vm.startPrank(settler);
         usdc().transfer(address(auction), funding);
         auction.openRound(round, root, funding);
         vm.stopPrank();
-        proof = new bytes32[](1);
-        proof[0] = other;
+        c.proof = new bytes32[](1);
+        c.proof[0] = other;
     }
 
     function _signPermit(uint256 key, address owner, uint256 value) internal view returns (bytes memory) {
