@@ -39,6 +39,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         address owner;
         address settler;
         address borrower;
+        address refundRecipient;
         uint16 maxDiscountBps;
         uint64 claimPeriod;
         uint256 reserved;
@@ -63,28 +64,33 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
     }
 
     /// @param owner_ Admin (the timelock).
-    /// @param settler_ Account that opens rounds and receives unused funding.
+    /// @param settler_ Account that opens rounds.
     /// @param borrower_ MorphoCredit borrower whose debt each claim's repayment is applied to.
+    /// @param refundRecipient_ Receives each closed round's unused funding.
     /// @param maxDiscountBps_ Deepest discount any allocation may carry.
     /// @param claimPeriod_ Seconds an opened round accepts claims.
     function initialize(
         address owner_,
         address settler_,
         address borrower_,
+        address refundRecipient_,
         uint16 maxDiscountBps_,
         uint64 claimPeriod_
     ) external initializer {
         if (owner_ == address(0) || settler_ == address(0) || borrower_ == address(0)) {
             revert ZeroAddress();
         }
+        if (refundRecipient_ == address(0)) revert ZeroAddress();
         if (maxDiscountBps_ >= BPS || claimPeriod_ == 0) revert InvalidConfig();
         AuctionStorage storage $ = _storage();
         $.owner = owner_;
         $.settler = settler_;
         $.borrower = borrower_;
+        $.refundRecipient = refundRecipient_;
         $.maxDiscountBps = maxDiscountBps_;
         $.claimPeriod = claimPeriod_;
         emit AuctionInitialized(owner_, settler_, borrower_);
+        emit RefundRecipientSet(refundRecipient_);
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
@@ -120,7 +126,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         uint256 returned = r.funding;
         r.funding = 0;
         $.reserved -= returned;
-        if (returned > 0) USDC.safeTransfer($.settler, returned);
+        if (returned > 0) USDC.safeTransfer($.refundRecipient, returned);
         emit RoundClosed(round, returned);
     }
 
@@ -142,6 +148,14 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
         if (borrower_ == address(0)) revert ZeroAddress();
         $.borrower = borrower_;
         emit BorrowerSet(borrower_);
+    }
+
+    /// @inheritdoc IUSD3RedemptionAuction
+    function setRefundRecipient(address refundRecipient_) external {
+        AuctionStorage storage $ = _onlyOwner();
+        if (refundRecipient_ == address(0)) revert ZeroAddress();
+        $.refundRecipient = refundRecipient_;
+        emit RefundRecipientSet(refundRecipient_);
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
@@ -214,6 +228,10 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable, EIP712 
 
     function borrower() external view returns (address) {
         return _storage().borrower;
+    }
+
+    function refundRecipient() external view returns (address) {
+        return _storage().refundRecipient;
     }
 
     function maxDiscountBps() external view returns (uint16) {

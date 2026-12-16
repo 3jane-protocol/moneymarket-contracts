@@ -95,8 +95,9 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         }
 
         USD3RedemptionAuction implementation = new USD3RedemptionAuction(USD3_PROXY, USDC);
-        bytes memory init =
-            abi.encodeCall(USD3RedemptionAuction.initialize, (admin, settler, ORIGINATION, 1_000, 1 days));
+        bytes memory init = abi.encodeCall(
+            USD3RedemptionAuction.initialize, (admin, settler, ORIGINATION, makeAddr("refundRecipient"), 1_000, 1 days)
+        );
         auction = IUSD3RedemptionAuction(address(new TransparentUpgradeableProxy(address(implementation), admin, init)));
 
         dealUSDC(settler, 10_000_000e6);

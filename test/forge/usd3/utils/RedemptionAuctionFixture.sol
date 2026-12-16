@@ -28,6 +28,7 @@ abstract contract RedemptionAuctionFixture is Setup {
     address internal admin = makeAddr("admin");
     address internal settler = makeAddr("settler");
     address internal origination = makeAddr("origination");
+    address internal refundRecipient = makeAddr("refundRecipient");
 
     uint256 internal constant SHARES = 4_000_000e6;
     uint256 internal constant ORIGINATION_DEBT = 10_000_000e6;
@@ -42,8 +43,9 @@ abstract contract RedemptionAuctionFixture is Setup {
         morphoCredit = USD3(address(strategy)).morphoCredit();
 
         USD3RedemptionAuction implementation = new USD3RedemptionAuction(address(usd3), address(underlyingAsset));
-        bytes memory init =
-            abi.encodeCall(USD3RedemptionAuction.initialize, (admin, settler, origination, MAX_DISCOUNT, CLAIM_PERIOD));
+        bytes memory init = abi.encodeCall(
+            USD3RedemptionAuction.initialize, (admin, settler, origination, refundRecipient, MAX_DISCOUNT, CLAIM_PERIOD)
+        );
         auction = IUSD3RedemptionAuction(address(new TransparentUpgradeableProxy(address(implementation), admin, init)));
         round = uint64(block.timestamp);
     }

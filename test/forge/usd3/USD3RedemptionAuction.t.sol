@@ -35,6 +35,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         assertEq(auction.owner(), admin);
         assertEq(auction.settler(), settler);
         assertEq(auction.borrower(), origination);
+        assertEq(auction.refundRecipient(), refundRecipient);
         assertEq(auction.maxDiscountBps(), MAX_DISCOUNT);
         assertEq(auction.claimPeriod(), CLAIM_PERIOD);
         assertEq(auction.usd3(), address(usd3));
@@ -42,11 +43,12 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
     function test_cannotReinitializeProxyOrInitializeImplementation() public {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        USD3RedemptionAuction(address(auction)).initialize(admin, settler, origination, MAX_DISCOUNT, CLAIM_PERIOD);
+        USD3RedemptionAuction(address(auction))
+            .initialize(admin, settler, origination, refundRecipient, MAX_DISCOUNT, CLAIM_PERIOD);
 
         USD3RedemptionAuction implementation = new USD3RedemptionAuction(address(usd3), address(underlyingAsset));
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        implementation.initialize(admin, settler, origination, MAX_DISCOUNT, CLAIM_PERIOD);
+        implementation.initialize(admin, settler, origination, refundRecipient, MAX_DISCOUNT, CLAIM_PERIOD);
     }
 
     function test_stateLivesInErc7201Namespace() public view {
@@ -241,7 +243,8 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         auction.claim(_c(a), 1e6, "");
 
         auction.closeRound(round);
-        assertEq(underlyingAsset.balanceOf(settler) - settlerBefore, funding, "unused funding back to the settler");
+        assertEq(underlyingAsset.balanceOf(refundRecipient), funding, "unused funding to the refund recipient");
+        assertEq(underlyingAsset.balanceOf(settler), settlerBefore, "not to the settler");
         assertEq(auction.reserved(), 0);
         assertEq(underlyingAsset.balanceOf(address(auction)), 0);
     }
@@ -406,17 +409,23 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.setClaimPeriod(1 days);
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
+        auction.setRefundRecipient(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
         auction.transferOwnership(alice);
 
         vm.startPrank(admin);
         auction.setBorrower(bob);
         auction.setSource(bob, true);
         auction.setClaimPeriod(3 days);
+        auction.setRefundRecipient(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.ZeroAddress.selector);
+        auction.setRefundRecipient(address(0));
         auction.transferOwnership(bob);
         vm.stopPrank();
         assertEq(auction.borrower(), bob);
         assertTrue(auction.isSource(bob));
         assertEq(auction.claimPeriod(), 3 days);
+        assertEq(auction.refundRecipient(), alice);
         assertEq(auction.owner(), bob);
     }
 

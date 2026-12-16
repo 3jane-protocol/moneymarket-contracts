@@ -11,7 +11,7 @@ pragma solidity >=0.8.22 <0.9.0;
 /// During the claim period each winner claims with their signed bid and its allocation: their shares are taken, the
 /// repayment for them is applied to the origination account's MorphoCredit debt, the shares are redeemed from USD3 in
 /// the same transaction and burned, the winner is paid NAV at claim time less the discount they signed, and the
-/// difference goes back to USD3. After the period, unused funding goes back to the settler.
+/// difference goes back to USD3. After the period, unused funding goes to the refund recipient the owner sets.
 /// @dev A claim must carry the owner's signature over the bid (ECDSA, or ERC-1271 for contract wallets such as Safes),
 /// so the root cannot give anyone terms they did not sign: the discount, source and round come from the signed bid, and
 /// at most the signed shares are ever redeemed against it. Leaves follow OpenZeppelin's StandardMerkleTree:
@@ -57,6 +57,7 @@ interface IUSD3RedemptionAuction {
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event SettlerSet(address indexed settler);
     event BorrowerSet(address indexed borrower);
+    event RefundRecipientSet(address indexed refundRecipient);
     event SourceSet(address indexed source, bool allowed);
     event ClaimPeriodSet(uint64 claimPeriod);
     event RoundOpened(uint64 indexed round, bytes32 root, uint256 funding, uint64 deadline);
@@ -105,12 +106,14 @@ interface IUSD3RedemptionAuction {
     /// @return payout USDC paid for the shares, to the caller or through the source.
     function claim(Claim calldata c, uint256 shares, bytes calldata auth) external returns (uint256 payout);
 
-    /// @notice After the claim period, return the round's unused funding to the settler.
+    /// @notice After the claim period, send the round's unused funding to the refund recipient.
     function closeRound(uint64 round) external;
 
     function setSettler(address settler) external;
     /// @notice The MorphoCredit borrower whose debt each claim's repayment is applied to (the origination account).
     function setBorrower(address borrower) external;
+    /// @notice Where `closeRound` sends unused funding.
+    function setRefundRecipient(address refundRecipient) external;
     function setSource(address source, bool allowed) external;
     function setClaimPeriod(uint64 claimPeriod) external;
     function transferOwnership(address newOwner) external;
@@ -129,6 +132,7 @@ interface IUSD3RedemptionAuction {
     function owner() external view returns (address);
     function settler() external view returns (address);
     function borrower() external view returns (address);
+    function refundRecipient() external view returns (address);
     function maxDiscountBps() external view returns (uint16);
     function claimPeriod() external view returns (uint64);
     function isSource(address source) external view returns (bool);
