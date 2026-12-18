@@ -75,7 +75,7 @@ contract USD3CurveBuybackForkTest is Test {
         uint256 sharesBefore = _facilityBorrowShares();
 
         vm.prank(executor);
-        uint256 usdcOut = buyback.execute(REPAY, USDC_IN, 160_000e6, 1_000e6);
+        uint256 usdcOut = buyback.execute(REPAY, USDC_IN, 1_000e6);
 
         assertLt(_facilityBorrowShares(), sharesBefore, "facility debt repaid");
         assertEq(USDC.balanceOf(address(buyback)), usdcOut, "repay spent, redemption proceeds kept");
@@ -88,15 +88,7 @@ contract USD3CurveBuybackForkTest is Test {
 
         vm.prank(executor);
         vm.expectPartialRevert(USD3CurveBuyback.InsufficientProfit.selector);
-        buyback.execute(REPAY, USDC_IN, 0, 100_000e6);
-    }
-
-    function test_execute_revertsBelowMinUsd3Out() public {
-        _releaseFence();
-
-        vm.prank(executor);
-        vm.expectRevert();
-        buyback.execute(REPAY, USDC_IN, 200_000e6, 0);
+        buyback.execute(REPAY, USDC_IN, 100_000e6);
     }
 
     function test_execute_revertsWithoutRepay() public {
@@ -104,13 +96,13 @@ contract USD3CurveBuybackForkTest is Test {
 
         vm.prank(executor);
         vm.expectRevert("ERC4626: redeem more than max");
-        buyback.execute(0, USDC_IN, 0, 0);
+        buyback.execute(0, USDC_IN, 0);
     }
 
     function test_execute_onlyExecutor() public {
         vm.prank(stranger);
         vm.expectRevert(USD3CurveBuyback.NotExecutor.selector);
-        buyback.execute(REPAY, USDC_IN, 0, 0);
+        buyback.execute(REPAY, USDC_IN, 0);
     }
 
     function test_ownerFunctions_onlyOwner() public {

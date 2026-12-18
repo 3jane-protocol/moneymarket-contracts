@@ -80,13 +80,11 @@ contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
     /// capacity the repay opens is used by this trade first.
     /// @param repayAmount USDC repaid on the facility borrower's debt to open withdraw capacity; 0 skips the repay.
     /// @param usdcIn USDC to spend on the Curve buy.
-    /// @param minUsd3Out Minimum USD3 shares from the last Curve hop (slippage bound for the whole route).
-    /// @param minProfit Minimum USDC gained over `usdcIn`; the trade reverts below it.
+    /// @param minProfit Minimum USDC gained over `usdcIn`; the trade reverts below it. This is the only slippage bound:
+    /// the Curve hops take any output, and since the USD3 is redeemed at a share price that cannot change within the
+    /// transaction, a floor on USDC out is a floor on the whole route.
     /// @return usdcOut USDC received from the redemption.
-    function execute(uint256 repayAmount, uint256 usdcIn, uint256 minUsd3Out, uint256 minProfit)
-        external
-        returns (uint256 usdcOut)
-    {
+    function execute(uint256 repayAmount, uint256 usdcIn, uint256 minProfit) external returns (uint256 usdcOut) {
         if (msg.sender != executor) revert NotExecutor();
 
         if (repayAmount > 0) {
@@ -101,7 +99,7 @@ contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
         uint256 frxUsd = FRXUSD_CRVUSD_POOL.exchange(1, 0, crvUsd, 0);
 
         FRXUSD.forceApprove(address(FRXUSD_USD3_POOL), frxUsd);
-        uint256 usd3 = FRXUSD_USD3_POOL.exchange(0, 1, frxUsd, minUsd3Out);
+        uint256 usd3 = FRXUSD_USD3_POOL.exchange(0, 1, frxUsd, 0);
 
         usdcOut = IUSD3Redeem(address(USD3)).redeem(usd3, address(this), address(this), 0);
         if (usdcOut < usdcIn + minProfit) revert InsufficientProfit(usdcOut, usdcIn + minProfit);
