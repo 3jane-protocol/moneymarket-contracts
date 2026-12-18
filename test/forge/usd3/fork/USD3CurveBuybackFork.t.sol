@@ -11,6 +11,8 @@ import {USD3CurveBuyback} from "../../../../src/usd3/USD3CurveBuyback.sol";
 interface IUSD3Admin {
     function marketParams() external view returns (MarketParams memory);
     function releaseRingFence(uint256 assets) external;
+    function ringFencedLiquidity() external view returns (uint256);
+    function availableWithdrawLimit(address owner) external view returns (uint256);
 }
 
 /// @dev ETH_RPC_URL=<archive rpc> FOUNDRY_PROFILE=fork FOUNDRY_EVM_VERSION=cancun \
@@ -26,7 +28,8 @@ contract USD3CurveBuybackForkTest is Test {
     address constant FACILITY_BORROWER = 0x3Ff3ff33D20a086834A095ed6ed562c9e189291b;
 
     uint256 constant USDC_IN = 200_000e6;
-    uint256 constant REPAY = 200_000e6;
+    /// @dev Must exceed the redemption value (~usdcIn + spread), since the fence starts level with cash.
+    uint256 constant REPAY = 210_000e6;
 
     USD3CurveBuyback buyback;
     address executor = makeAddr("executor");
@@ -44,10 +47,22 @@ contract USD3CurveBuybackForkTest is Test {
         deal(address(USDC), address(buyback), REPAY + USDC_IN);
     }
 
-    /// @dev Lowers the stale ring fence, leaving cash about level with the fence, as the timelock release will.
+    /// @dev Lowers the stale ring fence to exactly the cash USD3 can draw, so withdraw capacity is 0 until the repay.
     function _releaseFence() internal {
+        IUSD3Admin usd3 = IUSD3Admin(address(USD3));
+        uint256 fence = usd3.ringFencedLiquidity();
+
+        // Measure drawable cash: with no fence (and zero floors) withdraw capacity equals it.
+        uint256 snap = vm.snapshotState();
         vm.prank(TIMELOCK_24H);
-        IUSD3Admin(address(USD3)).releaseRingFence(6_738_000e6);
+        usd3.releaseRingFence(fence);
+        uint256 cash = usd3.availableWithdrawLimit(address(0));
+        vm.revertToState(snap);
+
+        vm.prank(TIMELOCK_24H);
+        usd3.releaseRingFence(fence - cash);
+        assertEq(usd3.ringFencedLiquidity(), cash, "fence equals drawable cash");
+        assertEq(usd3.availableWithdrawLimit(address(0)), 0, "no withdraw capacity before the repay");
     }
 
     function _facilityBorrowShares() internal view returns (uint256) {
