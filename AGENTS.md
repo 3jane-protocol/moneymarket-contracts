@@ -155,15 +155,6 @@ Targeted local command for LCC changes:
 - The bare `catch` in `_supplyToMorpho` (`src/usd3/USD3.sol:409`) swallows callee out-of-gas as well as reverts, via the 63/64 rule. On the permissionless deposit path a depositor can size transaction gas so the Morpho supply OOGs, the catch fires, and the deposit completes undeployed with a misleading `RebalanceDeferred`. The gas cost falls entirely on that depositor and a later tend deploys the funds; the other callers reach it through `onlyKeepers` entrypoints. Informational, no action needed.
 - `_pendingLoss()` (`src/usd3/USD3.sol:181-183`) can be switched off by donating USDC or waUSDC, since `nav()` (`USD3.sol:699-701`) rises while stored `totalAssets` does not. Masking a loss `L` requires donating `L` and unlocks at most `L·j/b` of extra deployment (`j` = junior share of supply, `b` = backing ratio). Where the subordination cap actually binds, `j/b ≤ 1`, so the donation costs at least what it unlocks and is unrecoverable — not an economic attack. Informational, no action needed.
 
-## USD3Buyback (`src/usd3/USD3Buyback.sol`)
-
-- TransparentUpgradeableProxy whose ProxyAdmin is owned by the 7d upgrade timelock. `owner` (the 24h parameters timelock) manages the call-target allowlist, the executor and withdrawals; `executor` (a hot wallet) can only call `execute`.
-- `execute` runs the executor's calls against allowlisted targets to turn USDC into USD3, repays facility debt sized to `previewRedeem(usd3) − availableWithdrawLimit` (plus a 1,000-unit rounding buffer), redeems all USD3 bought, and requires `usdcOut ≥ spent + minProfit`. The contract's USDC falls by about `spent` per trade; the difference is facility debt paydown, not a loss.
-- **Allowlist rule:** never allowlist tokens, Permit2, or vaults the contract holds shares in. Approvals are made per call and reset to zero, but state such a target keeps for the contract outlives the call. USDC, USD3, the Helper and the contract itself are rejected in code.
-- **ACCEPTED RISK — executor trust.** A compromised executor cannot take USDC principal, but it can take the spread (set `minProfit = 0` and divert the excess through an allowlisted target), turn the USDC balance into facility repays at break-even, and drain non-USDC tokens left in the contract. Revoking it goes through the 24h timelock.
-- **Ring fence dependency:** trades revert whenever USD3's ring fence is above drawable cash, because `availableWithdrawLimit` reads 0 and the computed repay does not cover the gap. Lowering a stale fence is a separate `releaseRingFence` timelock action and cannot be atomic with a trade. Shutdown bypasses the fence, so trades during a shutdown redeem fenced cash.
-- **Upgrade rule:** the contract depends on USD3's `previewRedeem`, `availableWithdrawLimit` and `redeem(…, maxLoss 0)` semantics and on `Helper.repay`. A USD3 or Helper upgrade that changes them requires re-validating this contract.
-
 ## Operational Preconditions Committed to Auditors
 
 These include commitments made on the record in the Guardian Audits review and owner-approved residual-risk
