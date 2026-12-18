@@ -25,12 +25,7 @@ interface IUSD3Redeem {
 /// @dev Deployed behind a TransparentUpgradeableProxy whose ProxyAdmin is owned by the 7d upgrade timelock. The owner
 /// (the 24h parameters timelock) allowlists call targets, sets the executor, transfers ownership and withdraws funds.
 /// The executor (a hot wallet) can only trade. Token approvals are made by the contract per call and reset to zero
-/// after it, and USDC, USD3, the Helper and this contract can never be targets, so no approval outlives a call. The
-/// owner must only allowlist targets that keep no balances or approvals for their callers (swap pools, mint contracts,
-/// aggregator routers), never tokens, Permit2, or vaults this contract holds shares in: within one call the profit
-/// check bounds the result, but state such a target keeps for this contract would outlive the call. Storage is
-/// append-only
-/// across upgrades.
+/// after it, and USDC, USD3, the Helper and this contract can never be targets. Storage is append-only across upgrades.
 contract USD3Buyback is Initializable {
     using SafeERC20 for IERC20;
 
