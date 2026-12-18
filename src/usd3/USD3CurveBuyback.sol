@@ -5,21 +5,25 @@ import {IERC20} from "../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "../../lib/openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Initializable} from "../../lib/openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "../../lib/openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import {MarketParams} from "../interfaces/IMorpho.sol";
+import {IHelper} from "../interfaces/IHelper.sol";
 
 interface ICurveStableSwap {
     function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) external returns (uint256);
 }
 
 interface IUSD3Redeem {
+    function marketParams() external view returns (MarketParams memory);
     function redeem(uint256 shares, address receiver, address owner, uint256 maxLoss) external returns (uint256);
 }
 
 /// @title USD3CurveBuyback
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
-/// @notice Holds USDC, buys USD3 below its share price on Curve (USDC -> crvUSD -> frxUSD -> USD3), redeems the USD3
-/// with the vault at its share price, and keeps the USDC proceeds. Each trade must return at least `usdcIn` plus the
-/// executor's `minProfit`, so a trade can never lose the contract's USDC, whatever slippage the executor accepts.
+/// @notice Holds USDC, optionally repays facility debt to open USD3 withdraw capacity, buys USD3 below its share price
+/// on Curve (USDC -> crvUSD -> frxUSD -> USD3), redeems the USD3 with the vault at its share price, and keeps the USDC
+/// proceeds. The trade leg must return at least `usdcIn` plus the executor's `minProfit`; the repay leg is spent on
+/// facility debt.
 /// @dev UUPS proxy. The owner (the 24h parameters timelock) upgrades, sets the executor, transfers ownership and
 /// withdraws funds. The executor (a hot wallet) can only trade. Redemption uses USD3's ordinary withdraw capacity, so a
 /// trade reverts when that capacity is below the value of the USD3 bought. Storage is append-only across upgrades.
@@ -30,6 +34,9 @@ contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
     IERC20 public constant CRVUSD = IERC20(0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E);
     IERC20 public constant FRXUSD = IERC20(0xCAcd6fd266aF91b8AeD52aCCc382b4e165586E29);
     IERC20 public constant USD3 = IERC20(0x056B269Eb1f75477a8666ae8C7fE01b64dD55eCc);
+
+    IHelper public constant HELPER = IHelper(0x2A66F992bF227D2e50eF19EDD21503C3c4F3f682);
+    address public constant FACILITY_BORROWER = 0x3Ff3ff33D20a086834A095ed6ed562c9e189291b;
 
     /// @notice Curve pool: coin 0 USDC, coin 1 crvUSD.
     ICurveStableSwap public constant USDC_CRVUSD_POOL = ICurveStableSwap(0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E);
@@ -44,7 +51,7 @@ contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event ExecutorSet(address indexed previousExecutor, address indexed newExecutor);
     event Withdrawn(address indexed token, address indexed to, uint256 amount);
-    event Bought(uint256 usdcIn, uint256 usd3Bought, uint256 usdcOut);
+    event Bought(uint256 repaid, uint256 usdcIn, uint256 usd3Bought, uint256 usdcOut);
 
     error NotOwner();
     error NotExecutor();
@@ -68,13 +75,24 @@ contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
         emit ExecutorSet(address(0), executor_);
     }
 
-    /// @notice Swaps `usdcIn` of the contract's USDC to USD3 on Curve, redeems all of it with USD3, and keeps the USDC.
-    /// @param usdcIn USDC to spend.
+    /// @notice Repays `repayAmount` of facility debt, swaps `usdcIn` of the contract's USDC to USD3 on Curve, redeems
+    /// all of it with USD3, and keeps the USDC. All from the contract's USDC, in one transaction, so the withdraw
+    /// capacity the repay opens is used by this trade first.
+    /// @param repayAmount USDC repaid on the facility borrower's debt to open withdraw capacity; 0 skips the repay.
+    /// @param usdcIn USDC to spend on the Curve buy.
     /// @param minUsd3Out Minimum USD3 shares from the last Curve hop (slippage bound for the whole route).
     /// @param minProfit Minimum USDC gained over `usdcIn`; the trade reverts below it.
     /// @return usdcOut USDC received from the redemption.
-    function execute(uint256 usdcIn, uint256 minUsd3Out, uint256 minProfit) external returns (uint256 usdcOut) {
+    function execute(uint256 repayAmount, uint256 usdcIn, uint256 minUsd3Out, uint256 minProfit)
+        external
+        returns (uint256 usdcOut)
+    {
         if (msg.sender != executor) revert NotExecutor();
+
+        if (repayAmount > 0) {
+            USDC.forceApprove(address(HELPER), repayAmount);
+            HELPER.repay(IUSD3Redeem(address(USD3)).marketParams(), repayAmount, FACILITY_BORROWER, "");
+        }
 
         USDC.forceApprove(address(USDC_CRVUSD_POOL), usdcIn);
         uint256 crvUsd = USDC_CRVUSD_POOL.exchange(0, 1, usdcIn, 0);
@@ -88,7 +106,7 @@ contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
         usdcOut = IUSD3Redeem(address(USD3)).redeem(usd3, address(this), address(this), 0);
         if (usdcOut < usdcIn + minProfit) revert InsufficientProfit(usdcOut, usdcIn + minProfit);
 
-        emit Bought(usdcIn, usd3, usdcOut);
+        emit Bought(repayAmount, usdcIn, usd3, usdcOut);
     }
 
     function setExecutor(address newExecutor) external onlyOwner {
