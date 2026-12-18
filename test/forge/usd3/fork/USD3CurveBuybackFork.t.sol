@@ -36,7 +36,13 @@ contract USD3CurveBuybackForkTest is Test {
     address stranger = makeAddr("stranger");
 
     function setUp() public {
-        vm.createSelectFork(vm.envString("ETH_RPC_URL"), FORK_BLOCK);
+        string memory rpc = vm.envOr("MAINNET_RPC_URL", string(""));
+        if (bytes(rpc).length == 0) rpc = vm.envOr("ETH_RPC_URL", string(""));
+        if (bytes(rpc).length == 0) {
+            vm.skip(true);
+            return;
+        }
+        vm.createSelectFork(rpc, FORK_BLOCK);
 
         USD3CurveBuyback impl = new USD3CurveBuyback();
         buyback = USD3CurveBuyback(
