@@ -85,6 +85,12 @@ Those live addresses must be read before relying on that path.
 - The waUSDC -> USDC migration is complete; upgrade tests now cover the current implementation upgrade path.
 - See `test/forge/usd3/integration/USD3UpgradeMultisigBatch.t.sol` and `test/forge/usd3/fork/USD3UpgradeForkTest.t.sol`.
 
+## USD3 Redemption Auction
+
+- `src/usd3/USD3RedemptionAuction.sol` (upgradeable proxy, ERC-7201 storage): weekly discount-to-NAV exit. The owner-set root poster (a multisig) posts a Merkle root of winners (bidding and allocation are off-chain); each winner claims once, in full, within the round's deadline.
+- A claim repays `previewRedeem(shares) + REPAY_MARGIN` of the borrower's (origination) MorphoCredit debt, redeems the shares in the same tx, pays NAV × (1 − discount) and accrues the spread, which anyone can sweep to the owner-set `spreadRecipient` (initially USD3). USD3 NAV is unchanged by the claim.
+- Shares held elsewhere arrive via allowlisted immutable `IRedemptionSource` contracts that the protocol deploys and owns; `USD3MorphoUnwinder` covers one Morpho Blue USD3/USDC market and never sells below its price floor. `claim` has no reentrancy guard, so a source must not hand control to an outside caller during `deliver` (see AGENTS.md).
+
 ## Test Architecture
 
 - Forge unit/integration/fuzz tests: `test/forge/`
