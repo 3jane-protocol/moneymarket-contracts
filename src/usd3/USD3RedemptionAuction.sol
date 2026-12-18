@@ -17,8 +17,8 @@ import {IRedemptionSource} from "./interfaces/IRedemptionSource.sol";
 /// @notice See `IUSD3RedemptionAuction`.
 /// @dev Implementation for a TransparentUpgradeableProxy. USD3 and USDC are implementation immutables; all mutable
 /// state lives in the ERC-7201 namespace `3jane.storage.USD3RedemptionAuction`, so the contract uses no sequential
-/// storage slots. The owner is meant to be a 3Jane timelock and the proxy's admin the ProxyAdmin owned by the 7-day
-/// timelock; neither address is fixed in code.
+/// storage slots. The owner is meant to be a 3Jane timelock, the root poster a multisig that can post rounds without
+/// a delay, and the proxy's admin the ProxyAdmin owned by the 7-day timelock; none of these addresses is fixed in code.
 ///
 /// The owner funds the proxy by plain USDC transfers and can withdraw any balance at any time. Shares that are not in
 /// a holder's wallet are delivered by allowlisted `IRedemptionSource` contracts.
@@ -50,6 +50,7 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         mapping(address source => bool) isSource;
         mapping(uint64 round => Round) rounds;
         mapping(bytes32 leaf => bool) claimed;
+        address rootPoster;
     }
 
     /// @dev keccak256(abi.encode(uint256(keccak256("3jane.storage.USD3RedemptionAuction")) - 1)) &
@@ -73,19 +74,22 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function initialize(address owner_, address borrower_) external initializer {
-        if (owner_ == address(0) || borrower_ == address(0)) revert ZeroAddress();
+    function initialize(address owner_, address borrower_, address rootPoster_) external initializer {
+        if (owner_ == address(0) || borrower_ == address(0) || rootPoster_ == address(0)) revert ZeroAddress();
         AuctionStorage storage $ = _storage();
         $.owner = owner_;
         $.borrower = borrower_;
+        $.rootPoster = rootPoster_;
         $.spreadRecipient = address(usd3);
         emit OwnershipTransferred(address(0), owner_);
         emit BorrowerSet(borrower_);
+        emit RootPosterSet(rootPoster_);
         emit SpreadRecipientSet(address(usd3));
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
-    function openRound(uint64 round, bytes32 root, uint64 deadline) external onlyOwner {
+    function openRound(uint64 round, bytes32 root, uint64 deadline) external {
+        if (msg.sender != _storage().rootPoster) revert NotRootPoster();
         if (root == bytes32(0) || deadline < block.timestamp) revert InvalidRound();
         Round storage r = _storage().rounds[round];
         if (r.root != bytes32(0)) revert RoundAlreadyOpened();
@@ -168,6 +172,12 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
+    function setRootPoster(address rootPoster_) external onlyOwner {
+        _storage().rootPoster = rootPoster_;
+        emit RootPosterSet(rootPoster_);
+    }
+
+    /// @inheritdoc IUSD3RedemptionAuction
     function setIdleRecipient(address recipient) external onlyOwner {
         if (recipient == address(0)) revert ZeroAddress();
         _storage().idleRecipient = recipient;
@@ -241,6 +251,10 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
 
     function operator() external view returns (address) {
         return _storage().operator;
+    }
+
+    function rootPoster() external view returns (address) {
+        return _storage().rootPoster;
     }
 
     function idleRecipient() external view returns (address) {

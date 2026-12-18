@@ -203,7 +203,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
     function test_walletClaimNeedsTheNav() public {
         uint256 a = _allocate(alice, 1_000_000e6, 200, false);
-        vm.prank(admin);
+        vm.prank(poster);
         auction.openRound(round, _root(), uint64(block.timestamp + 1 days));
         _fund(strategy.previewRedeem(1_000_000e6) + auction.REPAY_MARGIN() - 1);
         vm.expectRevert(IUSD3RedemptionAuction.InsufficientFunds.selector);
@@ -214,7 +214,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
     function test_looperClaimNeedsTheNavPlusPayout() public {
         uint256 l = _allocate(looper, COLLATERAL, 200, true);
-        vm.prank(admin);
+        vm.prank(poster);
         auction.openRound(round, _root(), uint64(block.timestamp + 1 days));
         vm.prank(looper);
         morpho.setAuthorization(address(unwinder), true);
@@ -229,16 +229,20 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
                                   OWNER
     //////////////////////////////////////////////////////////////*/
 
-    function test_openRoundIsOwnerOnlyAndOnce() public {
+    function test_openRoundIsRootPosterOnlyAndOnce() public {
         _allocate(alice, 1_000_000e6, 200, false);
         bytes32 root = _root();
         uint64 deadline = uint64(block.timestamp + 1 days);
 
         vm.prank(alice);
-        vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
+        vm.expectRevert(IUSD3RedemptionAuction.NotRootPoster.selector);
+        auction.openRound(round, root, deadline);
+        // The owner holds the fund-moving powers but cannot post roots.
+        vm.prank(admin);
+        vm.expectRevert(IUSD3RedemptionAuction.NotRootPoster.selector);
         auction.openRound(round, root, deadline);
 
-        vm.startPrank(admin);
+        vm.startPrank(poster);
         vm.expectRevert(IUSD3RedemptionAuction.InvalidRound.selector);
         auction.openRound(round, bytes32(0), deadline);
         vm.expectRevert(IUSD3RedemptionAuction.InvalidRound.selector);
@@ -277,7 +281,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         uint256 a = _allocate(alice, 1_000_000e6, 200, false);
         uint256 b = _allocate(bob, 1_000_000e6, 200, false);
         _fund(strategy.previewRedeem(1_000_000e6) + auction.REPAY_MARGIN());
-        vm.prank(admin);
+        vm.prank(poster);
         auction.openRound(round, _root(), uint64(block.timestamp + 1 days));
         _claim(a);
         uint256 spread = auction.accruedSpread();
@@ -346,7 +350,37 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
         // The operator cannot open rounds.
         vm.prank(ops);
+        vm.expectRevert(IUSD3RedemptionAuction.NotRootPoster.selector);
+        auction.openRound(round, bytes32(uint256(1)), uint64(block.timestamp + 1 days));
+    }
+
+    function test_ownerSetsTheRootPosterAndThePosterHasNoOtherPower() public {
+        assertEq(auction.rootPoster(), poster);
+        address multisig = makeAddr("multisig");
+        vm.prank(poster);
         vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
+        auction.setRootPoster(multisig);
+
+        vm.prank(poster);
+        vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
+        auction.withdraw(address(underlyingAsset), poster, 0);
+        vm.prank(poster);
+        vm.expectRevert(IUSD3RedemptionAuction.NotOwner.selector);
+        auction.setSource(poster, true);
+        vm.prank(poster);
+        vm.expectRevert(IUSD3RedemptionAuction.NotOperator.selector);
+        auction.withdrawIdle(0);
+
+        vm.expectEmit(address(auction));
+        emit IUSD3RedemptionAuction.RootPosterSet(multisig);
+        vm.prank(admin);
+        auction.setRootPoster(multisig);
+        assertEq(auction.rootPoster(), multisig);
+
+        vm.prank(poster);
+        vm.expectRevert(IUSD3RedemptionAuction.NotRootPoster.selector);
+        auction.openRound(round, bytes32(uint256(1)), uint64(block.timestamp + 1 days));
+        vm.prank(multisig);
         auction.openRound(round, bytes32(uint256(1)), uint64(block.timestamp + 1 days));
     }
 
@@ -522,9 +556,9 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
     function test_cannotReinitializeProxyOrInitializeImplementation() public {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        auction.initialize(alice, alice);
+        auction.initialize(alice, alice, alice);
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        auctionImpl.initialize(alice, alice);
+        auctionImpl.initialize(alice, alice, alice);
         assertEq(auctionImpl.owner(), address(0));
     }
 
@@ -535,12 +569,15 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         new USD3RedemptionAuction(address(usd3), address(0));
 
         // The proxy constructor bubbles the initializer's revert.
-        bytes memory noOwner = abi.encodeCall(USD3RedemptionAuction.initialize, (address(0), origination));
+        bytes memory noOwner = abi.encodeCall(USD3RedemptionAuction.initialize, (address(0), origination, poster));
         vm.expectRevert(IUSD3RedemptionAuction.ZeroAddress.selector);
         new TransparentUpgradeableProxy(address(auctionImpl), auctionProxyOwner, noOwner);
-        bytes memory noBorrower = abi.encodeCall(USD3RedemptionAuction.initialize, (admin, address(0)));
+        bytes memory noBorrower = abi.encodeCall(USD3RedemptionAuction.initialize, (admin, address(0), poster));
         vm.expectRevert(IUSD3RedemptionAuction.ZeroAddress.selector);
         new TransparentUpgradeableProxy(address(auctionImpl), auctionProxyOwner, noBorrower);
+        bytes memory noPoster = abi.encodeCall(USD3RedemptionAuction.initialize, (admin, origination, address(0)));
+        vm.expectRevert(IUSD3RedemptionAuction.ZeroAddress.selector);
+        new TransparentUpgradeableProxy(address(auctionImpl), auctionProxyOwner, noPoster);
     }
 
     function test_stateLivesInTheErc7201Namespace() public {
@@ -553,7 +590,8 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         _claim(a);
         (bytes32 root, uint64 deadline) = auction.rounds(round);
 
-        // Struct order: owner, borrower, isSource, rounds, claimed.
+        // Struct order: owner, borrower, spreadRecipient, accruedSpread, operator, idleRecipient, isSource, rounds,
+        // claimed, rootPoster.
         assertEq(_word(uint256(base)), uint256(uint160(admin)), "owner");
         assertEq(_word(uint256(base) + 1), uint256(uint160(origination)), "borrower");
         assertEq(_word(uint256(base) + 2), uint256(uint160(address(usd3))), "spreadRecipient");
@@ -565,6 +603,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         assertEq(bytes32(_word(roundSlot)), root, "round root");
         assertEq(_word(roundSlot + 1), deadline, "round deadline");
         assertEq(_word(uint256(keccak256(abi.encode(_leaf(a), uint256(base) + 8)))), 1, "claimed");
+        assertEq(_word(uint256(base) + 9), uint256(uint160(poster)), "rootPoster");
 
         // Nothing in the sequential slots a non-namespaced layout would use.
         for (uint256 i; i < 5; ++i) {
@@ -600,7 +639,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         assertFalse(auction.claimed(_leaf(b)));
 
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        auction.initialize(alice, alice);
+        auction.initialize(alice, alice, alice);
         _fund(strategy.previewRedeem(1_000_000e6) + auction.REPAY_MARGIN());
         vm.expectRevert(IUSD3RedemptionAuction.AlreadyClaimed.selector);
         _claim(a);

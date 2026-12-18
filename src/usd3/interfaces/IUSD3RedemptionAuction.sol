@@ -23,6 +23,7 @@ interface IUSD3RedemptionAuction {
     event SpreadRecipientSet(address indexed recipient);
     event SpreadSwept(address indexed recipient, uint256 amount);
     event OperatorSet(address indexed operator);
+    event RootPosterSet(address indexed rootPoster);
     event IdleRecipientSet(address indexed recipient);
     event IdleWithdrawn(address indexed recipient, uint256 amount);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
@@ -39,6 +40,7 @@ interface IUSD3RedemptionAuction {
     error ZeroAddress();
     error NotOwner();
     error NotOperator();
+    error NotRootPoster();
     error UnknownSource();
     error ShortDelivery();
     error InvalidRound();
@@ -50,13 +52,15 @@ interface IUSD3RedemptionAuction {
     error PendingLoss();
     error InsufficientFunds();
 
-    /// @notice Sets the owner and the borrower. Callable once, on the proxy.
-    /// @param owner_ Account that opens rounds, allowlists sources, sets the borrower and withdraws funds.
+    /// @notice Sets the owner, the borrower and the root poster. Callable once, on the proxy.
+    /// @param owner_ Account that allowlists sources, sets the borrower and roles, and withdraws funds.
     /// @param borrower_ MorphoCredit borrower whose debt each claim repays.
-    function initialize(address owner_, address borrower_) external;
+    /// @param rootPoster_ Account that opens rounds.
+    function initialize(address owner_, address borrower_, address rootPoster_) external;
 
-    /// @notice Opens `round` with its allocation `root`, claimable until `deadline` inclusive. Owner only; a round
-    /// opens once.
+    /// @notice Opens `round` with its allocation `root`, claimable until `deadline` inclusive. Root poster only; a
+    /// round opens once. A root cannot move funds by itself: every claim burns the claimer's USD3 and pays at most its
+    /// NAV, so a wrong root misprices or misdirects the round's budget but cannot take principal.
     function openRound(uint64 round, bytes32 root, uint64 deadline) external;
 
     /// @notice Claims the caller's whole allocation in `round`. For a wallet allocation (`source == address(0)`) the
@@ -92,6 +96,11 @@ interface IUSD3RedemptionAuction {
 
     /// @notice Sets the operator allowed to call `withdrawIdle`; zero disables it. Owner only.
     function setOperator(address operator) external;
+
+    /// @notice Sets the account allowed to call `openRound`; zero disables it. Owner only.
+    function setRootPoster(address rootPoster) external;
+
+    function rootPoster() external view returns (address);
 
     /// @notice Sets where `withdrawIdle` sends funds. Owner only.
     function setIdleRecipient(address recipient) external;

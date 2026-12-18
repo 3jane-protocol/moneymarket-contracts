@@ -55,6 +55,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
     IUSD3 internal vault = IUSD3(USD3_PROXY);
 
     address internal admin = makeAddr("usd3-redemption-fork-admin");
+    address internal poster = makeAddr("usd3-redemption-fork-root-poster");
     // The protocol origination account: the borrower each claim's repayment is applied to.
     address internal constant ORIGINATION = 0x3Ff3ff33D20a086834A095ed6ed562c9e189291b;
     uint256 internal constant HOLDING = 1_000_000e6;
@@ -90,7 +91,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
                 new TransparentUpgradeableProxy(
                     implementation,
                     makeAddr("usd3-redemption-fork-proxy-owner"),
-                    abi.encodeCall(USD3RedemptionAuction.initialize, (admin, ORIGINATION))
+                    abi.encodeCall(USD3RedemptionAuction.initialize, (admin, ORIGINATION, poster))
                 )
             )
         );
@@ -176,7 +177,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         dealUSDC(
             address(auction), vault.previewRedeem(HOLDING) + auction.REPAY_MARGIN() + auction.quote(HOLDING, DISCOUNT)
         );
-        vm.prank(admin);
+        vm.prank(poster);
         auction.openRound(ROUND, root, uint64(block.timestamp + 1 days));
         proof = new bytes32[](1);
         proof[0] = other;

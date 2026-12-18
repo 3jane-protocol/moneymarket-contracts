@@ -40,6 +40,7 @@ abstract contract RedemptionAuctionFixture is Setup {
 
     address internal admin = makeAddr("admin");
     address internal origination = makeAddr("origination");
+    address internal poster = makeAddr("rootPoster");
     address internal auctionProxyOwner = makeAddr("auctionProxyOwner");
 
     /// @dev The unwinder's price floor: below 1 - LLTV (8.5%).
@@ -68,7 +69,7 @@ abstract contract RedemptionAuctionFixture is Setup {
         TransparentUpgradeableProxy proxy = new TransparentUpgradeableProxy(
             address(auctionImpl),
             auctionProxyOwner,
-            abi.encodeCall(USD3RedemptionAuction.initialize, (admin, origination))
+            abi.encodeCall(USD3RedemptionAuction.initialize, (admin, origination, poster))
         );
         auction = USD3RedemptionAuction(address(proxy));
         auctionProxyAdmin = ProxyAdmin(address(uint160(uint256(vm.load(address(proxy), ERC1967Utils.ADMIN_SLOT)))));
@@ -138,7 +139,7 @@ abstract contract RedemptionAuctionFixture is Setup {
     /// @dev Funds the book and opens the round for a day.
     function _open() internal {
         _fund(_fundingForBook());
-        vm.prank(admin);
+        vm.prank(poster);
         auction.openRound(round, _root(), uint64(block.timestamp + 1 days));
     }
 
