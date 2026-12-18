@@ -3,7 +3,12 @@ pragma solidity ^0.8.22;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {IERC20} from "../../../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {ERC1967Proxy} from "../../../../lib/openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {
+    TransparentUpgradeableProxy,
+    ITransparentUpgradeableProxy
+} from "../../../../lib/openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {ProxyAdmin} from "../../../../lib/openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {ERC1967Utils} from "../../../../lib/openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {IMorpho, Id, MarketParams} from "../../../../src/interfaces/IMorpho.sol";
 import {MarketParamsLib} from "../../../../src/libraries/MarketParamsLib.sol";
 import {USD3CurveBuyback} from "../../../../src/usd3/USD3CurveBuyback.sol";
@@ -25,6 +30,7 @@ contract USD3CurveBuybackForkTest is Test {
     IERC20 constant USD3 = IERC20(0x056B269Eb1f75477a8666ae8C7fE01b64dD55eCc);
     IMorpho constant MORPHO = IMorpho(0xDe6e08ac208088cc62812Ba30608D852c6B0EcBc);
     address constant TIMELOCK_24H = 0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2;
+    address constant UPGRADE_TIMELOCK_7D = 0x3D3C41419Ab401cd25055E8f9421D7D96d887885;
     address constant FACILITY_BORROWER = 0x3Ff3ff33D20a086834A095ed6ed562c9e189291b;
 
     uint256 constant USDC_IN = 200_000e6;
@@ -47,7 +53,11 @@ contract USD3CurveBuybackForkTest is Test {
         USD3CurveBuyback impl = new USD3CurveBuyback();
         buyback = USD3CurveBuyback(
             address(
-                new ERC1967Proxy(address(impl), abi.encodeCall(USD3CurveBuyback.initialize, (TIMELOCK_24H, executor)))
+                new TransparentUpgradeableProxy(
+                    address(impl),
+                    UPGRADE_TIMELOCK_7D,
+                    abi.encodeCall(USD3CurveBuyback.initialize, (TIMELOCK_24H, executor))
+                )
             )
         );
         deal(address(USDC), address(buyback), FUNDING);
@@ -145,20 +155,31 @@ contract USD3CurveBuybackForkTest is Test {
         buyback.withdraw(USDC, executor, 1);
         vm.expectRevert(USD3CurveBuyback.NotOwner.selector);
         buyback.transferOwnership(executor);
-        vm.expectRevert(USD3CurveBuyback.NotOwner.selector);
-        buyback.upgradeToAndCall(address(new USD3CurveBuyback()), "");
         vm.stopPrank();
     }
 
-    function test_owner_setsExecutorWithdrawsAndUpgrades() public {
+    function test_owner_setsExecutorAndWithdraws() public {
         vm.startPrank(TIMELOCK_24H);
         buyback.setExecutor(stranger);
         buyback.withdraw(USDC, TIMELOCK_24H, USDC_IN);
-        buyback.upgradeToAndCall(address(new USD3CurveBuyback()), "");
         vm.stopPrank();
 
         assertEq(buyback.executor(), stranger);
         assertEq(USDC.balanceOf(TIMELOCK_24H), USDC_IN);
+    }
+
+    function test_upgrade_onlyThroughProxyAdminOwnedBy7dTimelock() public {
+        ProxyAdmin admin = ProxyAdmin(address(uint160(uint256(vm.load(address(buyback), ERC1967Utils.ADMIN_SLOT)))));
+        assertEq(admin.owner(), UPGRADE_TIMELOCK_7D, "ProxyAdmin owned by the 7d timelock");
+        address newImpl = address(new USD3CurveBuyback());
+
+        vm.prank(TIMELOCK_24H);
+        vm.expectRevert();
+        admin.upgradeAndCall(ITransparentUpgradeableProxy(address(buyback)), newImpl, "");
+
+        vm.prank(UPGRADE_TIMELOCK_7D);
+        admin.upgradeAndCall(ITransparentUpgradeableProxy(address(buyback)), newImpl, "");
+        assertEq(address(uint160(uint256(vm.load(address(buyback), ERC1967Utils.IMPLEMENTATION_SLOT)))), newImpl);
         assertEq(buyback.owner(), TIMELOCK_24H, "state survives the upgrade");
     }
 

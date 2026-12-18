@@ -4,7 +4,6 @@ pragma solidity 0.8.22;
 import {IERC20} from "../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "../../lib/openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Initializable} from "../../lib/openzeppelin/contracts/proxy/utils/Initializable.sol";
-import {UUPSUpgradeable} from "../../lib/openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 import {MarketParams} from "../interfaces/IMorpho.sol";
 import {IHelper} from "../interfaces/IHelper.sol";
 
@@ -26,10 +25,11 @@ interface IUSD3Redeem {
 /// facility debt needed to open the USD3 withdraw capacity the redemption is missing, redeems the USD3 at its share
 /// price, and keeps the USDC proceeds. The trade must return at least `usdcIn` plus the executor's `minProfit`; the
 /// repay is spent on facility debt.
-/// @dev UUPS proxy. The owner (the 24h parameters timelock) upgrades, sets the executor, transfers ownership and
-/// withdraws funds. The executor (a hot wallet) can only trade. Redemption uses USD3's ordinary withdraw capacity, so a
+/// @dev Deployed behind a TransparentUpgradeableProxy whose ProxyAdmin is owned by the 7d upgrade timelock. The owner
+/// (the 24h parameters timelock) sets the executor, transfers ownership and withdraws funds. The executor (a hot
+/// wallet) can only trade. Redemption uses USD3's ordinary withdraw capacity, so a
 /// trade reverts when that capacity is below the value of the USD3 bought. Storage is append-only across upgrades.
-contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
+contract USD3CurveBuyback is Initializable {
     using SafeERC20 for IERC20;
 
     IERC20 public constant USDC = IERC20(0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48);
@@ -133,6 +133,4 @@ contract USD3CurveBuyback is Initializable, UUPSUpgradeable {
         token.safeTransfer(to, amount);
         emit Withdrawn(address(token), to, amount);
     }
-
-    function _authorizeUpgrade(address) internal override onlyOwner {}
 }
