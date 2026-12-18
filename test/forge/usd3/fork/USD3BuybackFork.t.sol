@@ -96,6 +96,7 @@ contract USD3BuybackForkTest is Test {
 
         vm.prank(TIMELOCK_24H);
         usd3.releaseRingFence(fence - cash);
+        assertEq(usd3.ringFencedLiquidity(), cash, "fence equals drawable cash");
         assertEq(usd3.availableWithdrawLimit(address(0)), 0, "no withdraw capacity before the repay");
     }
 
