@@ -105,6 +105,9 @@ contract USD3 is BaseHooksUpgradeable {
     /// @notice Fenced capital-call cash in USDC asset units.
     uint256 public ringFencedLiquidity;
 
+    /// @notice Share owners whose withdrawal limit is not reduced by `ringFencedLiquidity`.
+    mapping(address => bool) public ringFenceBypass;
+
     /*//////////////////////////////////////////////////////////////
                             EVENTS
     //////////////////////////////////////////////////////////////*/
@@ -113,6 +116,7 @@ contract USD3 is BaseHooksUpgradeable {
     event RingFenceConduitUpdated(address indexed conduit, bool enabled);
     event RingFencedLiquidityIncreased(address indexed conduit, uint256 assets, uint256 newTotal);
     event RingFenceReleased(uint256 assets, uint256 newTotal);
+    event RingFenceBypassUpdated(address indexed account, bool enabled);
     event MinDepositUpdated(uint256 newMinDeposit);
     event TrancheShareSynced(uint256 trancheShare);
     event RebalanceDeferred(uint256 waUSDCAmount);
@@ -460,7 +464,7 @@ contract USD3 is BaseHooksUpgradeable {
     /// geometrically toward the nominal floor. The nominal floor is the hard ring-fence and should be set alongside
     /// the bps floor whenever a fixed asset amount must remain reserved.
     /// @return Maximum amount that can be withdrawn
-    function availableWithdrawLimit(address) public view override returns (uint256) {
+    function availableWithdrawLimit(address _owner) public view override returns (uint256) {
         // Get available liquidity first
         uint256 idleAsset = asset.balanceOf(address(this));
         uint256 totalAssets = TokenizedStrategy.totalAssets();
@@ -505,7 +509,9 @@ contract USD3 is BaseHooksUpgradeable {
         }
 
         // The fence reserves realized cash liquidity; nominal and bps floors reserve against totalAssets below.
-        availableLiquidity = Math.saturatingSub(availableLiquidity, ringFencedLiquidity);
+        if (!ringFenceBypass[_owner]) {
+            availableLiquidity = Math.saturatingSub(availableLiquidity, ringFencedLiquidity);
+        }
 
         IProtocolConfig config = _protocolConfig();
         uint256 nominalFloor = config.config(ProtocolConfigLib.USD3_REDEMPTION_FLOOR);
@@ -790,6 +796,19 @@ contract USD3 is BaseHooksUpgradeable {
     function setRingFenceConduit(address _conduit, bool _enabled) external onlyManagement {
         ringFenceConduit[_conduit] = _enabled;
         emit RingFenceConduitUpdated(_conduit, _enabled);
+    }
+
+    /**
+     * @notice Update whether an owner's withdrawal limit ignores the ring fence.
+     * @dev The pending-loss guard and the nominal and bps redemption floors still apply. A bypassed owner can redeem
+     * fenced cash, so list only contracts that repay at least the cash they redeem in the same transaction. The bypass
+     * keys on the share owner, so it also covers anyone the owner approves to redeem its shares.
+     * @param _account Share owner to update.
+     * @param _enabled True to skip the ring fence for this owner, false to apply it.
+     */
+    function setRingFenceBypass(address _account, bool _enabled) external onlyManagement {
+        ringFenceBypass[_account] = _enabled;
+        emit RingFenceBypassUpdated(_account, _enabled);
     }
 
     /**

@@ -235,6 +235,8 @@ oracle determine an asset-for-asset settlement rate would separately re-arm the 
 
 This makes the release an **owner-discipline duty**: management must release once a purchase settles, computing the amount from `RingFencedLiquidityIncreased` events, and must revalidate on any conduit change (`setRingFenceConduit`). Forgetting is silent, and because the accumulator is global rather than per-conduit, a stale reservation haircuts every unrelated depositor's withdrawal capacity. Known imprecision: the funding top-up over-credits the fence by up to `MAX_FUNDING_TOP_UP` (1,000 base units) per funding.
 
+**Ring-fence bypass.** `setRingFenceBypass` (`onlyManagement`) lets a share owner's `availableWithdrawLimit` skip the ring-fence subtraction; the pending-loss guard and redemption floors still apply. A bypassed owner can redeem cash the fence reserves for origination, so management lists only protocol-owned contracts that, in the same transaction, repay at least the cash they redeem (net pool cash is unchanged) and never approve their USD3 to another address (the bypass keys on the owner, so an approved spender inherits it). Listing a contract that breaks either property lets it drain fenced cash.
+
 **M-02 / M-03 / M-11 (round 2) — markdown-driven junior misattribution and stale-markdown exit.** Accepted without code fixes:
 
 - Junior principal is **not** restored when a markdown reverses. The mitigation is operational: airdrop USD3 to sUSD3 when an impairment reverses. M-03 (fee-share sizing) is coupled — fixing it alone deepens the misattribution the airdrop must then cover — so both are accepted together.
