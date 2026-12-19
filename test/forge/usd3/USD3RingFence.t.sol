@@ -48,6 +48,7 @@ contract USD3RingFenceTest is Setup {
     event RingFenceConduitUpdated(address indexed conduit, bool enabled);
     event RingFencedLiquidityIncreased(address indexed conduit, uint256 assets, uint256 newTotal);
     event RingFenceReleased(uint256 assets, uint256 newTotal);
+    event RingFenceBypassUpdated(address indexed account, bool enabled);
 
     USD3 public usd3Strategy;
     MockProtocolConfig public protocolConfig;
@@ -296,6 +297,66 @@ contract USD3RingFenceTest is Setup {
         usd3Strategy.setRingFenceConduit(address(conduit), false);
 
         assertFalse(usd3Strategy.ringFenceConduit(address(conduit)), "conduit disabled");
+    }
+
+    function test_bypassedOwnerRedeemsFencedCashOthersStayFenced() public {
+        _depositFor(alice, LARGE_AMOUNT);
+        _depositFor(bob, MEDIUM_AMOUNT);
+        _enableConduitAndDeposit(MEDIUM_AMOUNT);
+
+        // Borrow all unfenced cash so only the fenced MEDIUM_AMOUNT remains.
+        createMarketDebt(makeAddr("bypass-borrower"), LARGE_AMOUNT + MEDIUM_AMOUNT);
+        assertEq(usd3Strategy.availableWithdrawLimit(alice), 0, "fence blocks before bypass");
+
+        vm.prank(management);
+        usd3Strategy.setRingFenceBypass(alice, true);
+
+        assertEq(usd3Strategy.availableWithdrawLimit(alice), MEDIUM_AMOUNT, "bypass sees fenced cash");
+        assertEq(ITokenizedStrategy(address(usd3Strategy)).maxWithdraw(alice), MEDIUM_AMOUNT, "maxWithdraw");
+        assertEq(usd3Strategy.availableWithdrawLimit(bob), 0, "other owners stay fenced");
+
+        vm.prank(alice);
+        uint256 withdrawn = usd3Strategy.withdraw(MEDIUM_AMOUNT, alice, alice);
+        assertEq(withdrawn, MEDIUM_AMOUNT, "bypassed owner withdraws fenced cash");
+        assertEq(usd3Strategy.ringFencedLiquidity(), MEDIUM_AMOUNT, "withdrawal does not release fence");
+
+        vm.prank(management);
+        usd3Strategy.setRingFenceBypass(alice, false);
+        assertEq(usd3Strategy.availableWithdrawLimit(alice), 0, "revoked bypass applies fence again");
+    }
+
+    function test_bypassStillAppliesRedemptionFloors() public {
+        _depositFor(alice, LARGE_AMOUNT);
+        _enableConduitAndDeposit(MEDIUM_AMOUNT);
+
+        vm.prank(management);
+        usd3Strategy.setRingFenceBypass(alice, true);
+        assertEq(usd3Strategy.availableWithdrawLimit(alice), LARGE_AMOUNT + MEDIUM_AMOUNT, "no fence, no floor");
+
+        _setConfig(ProtocolConfigLib.USD3_REDEMPTION_FLOOR, 300_000e6);
+        assertEq(usd3Strategy.availableWithdrawLimit(alice), 800_000e6, "nominal floor binds");
+
+        _setConfig(ProtocolConfigLib.USD3_REDEMPTION_FLOOR, 0);
+        _setConfig(ProtocolConfigLib.USD3_REDEMPTION_FLOOR_BPS, 5_000);
+        assertEq(usd3Strategy.availableWithdrawLimit(alice), 550_000e6, "bps floor binds");
+    }
+
+    function test_setRingFenceBypassAccessControlAndEvent() public {
+        vm.prank(nonManagement);
+        vm.expectRevert();
+        usd3Strategy.setRingFenceBypass(alice, true);
+
+        vm.expectEmit(true, false, false, true, address(usd3Strategy));
+        emit RingFenceBypassUpdated(alice, true);
+        vm.prank(management);
+        usd3Strategy.setRingFenceBypass(alice, true);
+        assertTrue(usd3Strategy.ringFenceBypass(alice), "bypass enabled");
+
+        vm.expectEmit(true, false, false, true, address(usd3Strategy));
+        emit RingFenceBypassUpdated(alice, false);
+        vm.prank(management);
+        usd3Strategy.setRingFenceBypass(alice, false);
+        assertFalse(usd3Strategy.ringFenceBypass(alice), "bypass disabled");
     }
 
     function _depositFor(address receiver, uint256 assets) internal {
