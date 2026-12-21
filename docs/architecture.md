@@ -88,7 +88,7 @@ Those live addresses must be read before relying on that path.
 ## USD3 Redemption Auction
 
 - `src/usd3/USD3RedemptionAuction.sol` (upgradeable proxy, ERC-7201 storage): weekly discount-to-NAV exit. The owner-set root poster (a multisig) posts a Merkle root of winners (bidding and allocation are off-chain); each winner claims once, in full, within the round's deadline.
-- A claim repays `previewRedeem(shares) + REPAY_MARGIN` of the borrower's (origination) MorphoCredit debt, redeems the shares in the same tx, pays NAV × (1 − discount) and accrues the spread, which anyone can sweep to the owner-set `spreadRecipient` (initially USD3). USD3 NAV is unchanged by the claim.
+- A claim repays `previewRedeem(shares) + REPAY_MARGIN` of the borrower's (origination) MorphoCredit debt, redeems the shares in the same tx, pays NAV × (1 − discount) and accrues the spread, which anyone can sweep to the owner-set `spreadRecipient` (initially USD3). USD3 NAV is unchanged by the claim. The auction is on USD3's ring-fence bypass list, so its redeem is not blocked by the LCC ring fence; the repayment adds the cash the redemption takes, so fenced cash is left alone.
 - Shares held elsewhere arrive via allowlisted immutable `IRedemptionSource` contracts that the protocol deploys and owns; `USD3MorphoUnwinder` covers one Morpho Blue USD3/USDC market and never sells below its price floor. `claim` has no reentrancy guard, so a source must not hand control to an outside caller during `deliver` (see AGENTS.md).
 
 ## Test Architecture

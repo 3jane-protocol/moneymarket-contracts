@@ -4,6 +4,10 @@ pragma solidity ^0.8.18;
 import {RedemptionAuctionFixture} from "./utils/RedemptionAuctionFixture.sol";
 import {MockMorphoBlue} from "./mocks/MockMorphoBlue.sol";
 import {USD3RedemptionAuction} from "../../../src/usd3/USD3RedemptionAuction.sol";
+import {USD3} from "../../../src/usd3/USD3.sol";
+import {Helper} from "../../../src/Helper.sol";
+import {MorphoCredit} from "../../../src/MorphoCredit.sol";
+import {MarketParams, Id} from "../../../src/interfaces/IMorpho.sol";
 import {IUSD3RedemptionAuction} from "../../../src/usd3/interfaces/IUSD3RedemptionAuction.sol";
 import {IMorphoBlueMarket} from "../../../src/usd3/interfaces/IMorphoBlueMarket.sol";
 import {USD3MorphoUnwinder} from "../../../src/usd3/USD3MorphoUnwinder.sol";
@@ -649,6 +653,126 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
 
     function _word(uint256 slot) internal view returns (uint256) {
         return uint256(vm.load(address(auction), bytes32(slot)));
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               RING FENCE
+    //////////////////////////////////////////////////////////////*/
+
+    function test_claimRevertsWhileFenceExceedsCashWithoutBypass() public {
+        _fenceAboveCash();
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _open();
+
+        Alloc memory alloc = book[a];
+        bytes32[] memory proof = _proof(a);
+        vm.prank(alice);
+        vm.expectRevert(bytes("ERC4626: redeem more than max"));
+        auction.claim(round, alloc.shares, alloc.discountBps, alloc.source, proof);
+    }
+
+    /// @dev With the fence above drawable cash, a bypassed auction still fills wallet and looper claims, other holders
+    /// stay fenced, and each claim repays at least the cash it redeems, so the cash the fence reserves is untouched.
+    function test_bypassedAuctionClaimsWhileFenceExceedsCash() public {
+        uint256 fence = _fenceAboveCash();
+        _bypassAuction();
+        uint256 w = _allocate(alice, 1_000_000e6, 200, false);
+        uint256 l = _allocate(looper, COLLATERAL, 200, true);
+        _open();
+        vm.prank(looper);
+        morpho.setAuthorization(address(unwinder), true);
+
+        uint256 cashBefore = _drawableCash();
+        assertLt(cashBefore, fence, "fence exceeds drawable cash");
+        assertEq(strategy.availableWithdrawLimit(bob), 0, "holders are fenced out");
+
+        assertEq(_claim(w), auction.quote(1_000_000e6, 200), "wallet claim filled");
+        assertEq(_claim(l), auction.quote(COLLATERAL, 200), "looper claim filled");
+
+        assertGe(_drawableCash(), cashBefore, "claims leave drawable cash no lower");
+        assertLe(_drawableCash(), cashBefore + 2 * auction.REPAY_MARGIN(), "only the repay margins stay behind");
+        assertEq(USD3(address(strategy)).ringFencedLiquidity(), fence, "fence unchanged");
+        assertEq(strategy.availableWithdrawLimit(bob), 0, "holders are still fenced out");
+    }
+
+    /// @dev Revoking the bypass makes the fence apply to the auction again.
+    function test_revokedBypassBlocksClaimsAgain() public {
+        _fenceAboveCash();
+        _bypassAuction();
+        vm.prank(management);
+        USD3(address(strategy)).setRingFenceBypass(address(auction), false);
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _open();
+
+        Alloc memory alloc = book[a];
+        bytes32[] memory proof = _proof(a);
+        vm.prank(alice);
+        vm.expectRevert(bytes("ERC4626: redeem more than max"));
+        auction.claim(round, alloc.shares, alloc.discountBps, alloc.source, proof);
+    }
+
+    /// @dev Any bypassed claim, whatever its size, discount or source, changes USD3's drawable cash only by the repay
+    /// margin it leaves behind.
+    function testFuzz_bypassedClaimNeverSpendsFencedCash(uint256 shares, uint16 discountBps, bool onMorpho) public {
+        discountBps = uint16(bound(discountBps, 1, onMorpho ? MAX_LOOPER_DISCOUNT_BPS : 5_000));
+        shares = bound(shares, 1e6, onMorpho ? COLLATERAL : SHARES);
+        _fenceAboveCash();
+        _bypassAuction();
+        address holder = onMorpho ? looper : alice;
+        uint256 i = _allocate(holder, shares, discountBps, onMorpho);
+        _open();
+        if (onMorpho) {
+            vm.prank(looper);
+            morpho.setAuthorization(address(unwinder), true);
+        }
+        uint256 cashBefore = _drawableCash();
+
+        _claim(i);
+
+        assertGe(_drawableCash(), cashBefore, "claim never spends fenced cash");
+        assertLe(_drawableCash(), cashBefore + auction.REPAY_MARGIN(), "claim leaves at most its repay margin");
+    }
+
+    /// @dev Mirrors mainnet: an LCC conduit's capital-call deposit raises the fence, then the facility borrows that
+    /// cash, leaving the fence above what USD3 can draw. Returns the fence.
+    function _fenceAboveCash() internal returns (uint256 fence) {
+        address conduit = makeAddr("lcc-conduit");
+        vm.prank(management);
+        USD3(address(strategy)).setRingFenceConduit(conduit, true);
+        _fundHolder(conduit, 3_000_000e6);
+        fence = USD3(address(strategy)).ringFencedLiquidity();
+        assertEq(fence, 3_000_000e6, "conduit deposit fenced");
+
+        _draw(makeAddr("facility-draw"), _drawableCash() - 100_000e6);
+        assertEq(_drawableCash(), 100_000e6, "drawable cash below the fence");
+    }
+
+    /// @dev Borrows `assets` from USD3's market within the current payment cycle.
+    function _draw(address borrower, uint256 assets) internal {
+        vm.prank(keeper);
+        strategy.report();
+        MarketParams memory mp = USD3(address(strategy)).marketParams();
+        Id id = USD3(address(strategy)).marketId();
+        vm.prank(mp.creditLine);
+        MorphoCredit(address(morphoCredit)).setCreditLine(id, borrower, assets * 2, 0);
+        Helper helper_ = Helper(MorphoCredit(address(morphoCredit)).helper());
+        vm.prank(borrower);
+        helper_.borrow(mp, assets);
+    }
+
+    function _bypassAuction() internal {
+        vm.prank(management);
+        USD3(address(strategy)).setRingFenceBypass(address(auction), true);
+    }
+
+    /// @dev USD3's drawable cash, read through a bypassed probe so the fence is not subtracted (floors are zero here).
+    function _drawableCash() internal returns (uint256) {
+        address probe = makeAddr("cash-probe");
+        if (!USD3(address(strategy)).ringFenceBypass(probe)) {
+            vm.prank(management);
+            USD3(address(strategy)).setRingFenceBypass(probe, true);
+        }
+        return strategy.availableWithdrawLimit(probe);
     }
 
     /*//////////////////////////////////////////////////////////////

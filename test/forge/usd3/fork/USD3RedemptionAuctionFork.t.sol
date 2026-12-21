@@ -46,7 +46,8 @@ interface IVmEvmVersion {
  * @title USD3RedemptionAuctionForkTest
  * @notice Opens a round and claims allocations against the live USD3 proxy (upgraded to the current implementation),
  * MorphoCredit, the production Helper and the origination account's real debt, plus a looper on the live Morpho Blue
- * USD3/USDC market.
+ * USD3/USDC market. The ring fence sits above USD3's drawable cash and the auction is on USD3's ring-fence bypass
+ * list, so claims go through while ordinary holders can withdraw nothing.
  */
 contract USD3RedemptionAuctionForkTest is MainnetForkBase {
     USD3RedemptionAuction internal auction;
@@ -70,8 +71,12 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
     bytes32 internal constant USD3_USDC_MARKET = 0xe3df58f9d3011b7481ff36b939fa5f8da642f34ea5792d25d3958dbf1efa26d7;
 
     uint64 internal constant ROUND = 1;
-    /// @dev Spare redeemable cash left in USD3 after the fence release: none, as when bots have drained it.
-    uint256 internal constant FENCE_MARGIN = 0;
+    /// @dev USD3's `ringFencedLiquidity` storage slot.
+    uint256 internal constant RING_FENCED_LIQUIDITY_SLOT = 65;
+    /// @dev How far the fence sits above USD3's drawable cash.
+    uint256 internal constant FENCE_EXCESS = 5_000_000e6;
+
+    address internal cashProbe = makeAddr("usd3-redemption-fork-cash-probe");
 
     function setUp() public override {
         super.setUp();
@@ -83,7 +88,7 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         _upgradeUsd3ToCurrent();
         vm.prank(ITokenizedStrategy(USD3_PROXY).keeper());
         ITokenizedStrategy(USD3_PROXY).report();
-        _releaseFenceToRedeemableCash();
+        _fenceAboveCash();
 
         address implementation = address(new USD3RedemptionAuction(USD3_PROXY, USDC));
         auction = USD3RedemptionAuction(
@@ -98,6 +103,8 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         unwinder = new USD3MorphoUnwinder(address(auction), MORPHO_BLUE, _marketParams(), MAX_LOOPER_DISCOUNT);
         vm.prank(admin);
         auction.setSource(address(unwinder), true);
+        vm.prank(ITokenizedStrategy(USD3_PROXY).management());
+        USD3(USD3_PROXY).setRingFenceBypass(address(auction), true);
     }
 
     function test_fork_marketIdMatchesLiveMarket() public requiresFork {
@@ -119,9 +126,12 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         uint256 supplyBefore = usd3.totalSupply();
         uint256 debtBefore = _originationBorrowShares();
         uint256 cashBefore = usdc().balanceOf(address(auction));
+        uint256 drawableBefore = _drawableCash();
 
         vm.prank(holder);
         auction.claim(ROUND, HOLDING, DISCOUNT, address(0), proof);
+
+        _assertFencedCashUntouched(drawableBefore);
 
         assertEq(usdc().balanceOf(holder), payout, "paid NAV less discount");
         assertEq(usd3.balanceOf(holder), 0, "shares delivered");
@@ -146,9 +156,12 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         uint256 repaid = vault.previewRedeem(HOLDING);
         uint256 supplyBefore = usd3.totalSupply();
         uint256 cashBefore = usdc().balanceOf(address(auction));
+        uint256 drawableBefore = _drawableCash();
 
         vm.prank(looper);
         auction.claim(ROUND, HOLDING, DISCOUNT, address(unwinder), proof);
+
+        _assertFencedCashUntouched(drawableBefore);
 
         (, uint128 borrowShares, uint128 collateral) = morpho.position(USD3_USDC_MARKET, looper);
         assertEq(borrowShares, 0, "debt repaid");
@@ -207,27 +220,27 @@ contract USD3RedemptionAuctionForkTest is MainnetForkBase {
         vm.stopPrank();
     }
 
-    /// @dev Redemptions only reach cash beyond the LCC ring fence. Models the realistic state: management releases the
-    /// fence down to USD3's redeemable cash less FENCE_MARGIN, so USD3 has no spare withdrawable cash and each claim's
-    /// own repayment is the only cash its redemption can use. The redeemable cash is measured with the whole fence
-    /// released, then the state is rolled back and only the needed amount is released.
-    function _releaseFenceToRedeemableCash() internal {
-        uint256 fence = USD3(USD3_PROXY).ringFencedLiquidity();
-        if (fence == 0) return;
-        address management = ITokenizedStrategy(USD3_PROXY).management();
+    /// @dev Models a stale fence, as on mainnet in December 2026 when a 9.8M fence stood against about 3.1M of drawable
+    /// cash: the fence is written above all of USD3's drawable cash, so ordinary holders can withdraw nothing.
+    function _fenceAboveCash() internal {
+        vm.prank(ITokenizedStrategy(USD3_PROXY).management());
+        USD3(USD3_PROXY).setRingFenceBypass(cashProbe, true);
+        uint256 fence = _drawableCash() + FENCE_EXCESS;
+        vm.store(USD3_PROXY, bytes32(RING_FENCED_LIQUIDITY_SLOT), bytes32(fence));
+        assertEq(USD3(USD3_PROXY).ringFencedLiquidity(), fence, "fence slot");
+        assertEq(vault.availableWithdrawLimit(address(1)), 0, "holders are fenced out");
+    }
 
-        uint256 snapshot = vm.snapshotState();
-        vm.prank(management);
-        USD3(USD3_PROXY).releaseRingFence(fence);
-        uint256 cash = vault.availableWithdrawLimit(address(1));
-        vm.revertToState(snapshot);
+    /// @dev USD3's drawable cash for a bypassed owner: the fence is not subtracted, the floors are.
+    function _drawableCash() internal view returns (uint256) {
+        return vault.availableWithdrawLimit(cashProbe);
+    }
 
-        uint256 target = cash > FENCE_MARGIN ? cash - FENCE_MARGIN : 0;
-        if (fence > target) {
-            vm.prank(management);
-            USD3(USD3_PROXY).releaseRingFence(fence - target);
-        }
-        assertEq(vault.availableWithdrawLimit(address(1)), cash - USD3(USD3_PROXY).ringFencedLiquidity(), "spare cash");
+    /// @dev A claim repays at least the cash it redeems, so the fenced cash is still there and holders stay fenced out.
+    function _assertFencedCashUntouched(uint256 drawableBefore) internal view {
+        assertGe(_drawableCash(), drawableBefore, "claim never spends fenced cash");
+        assertLe(_drawableCash(), drawableBefore + auction.REPAY_MARGIN(), "claim leaves at most its repay margin");
+        assertEq(vault.availableWithdrawLimit(address(1)), 0, "holders are still fenced out");
     }
 
     function _originationBorrowShares() internal view returns (uint256 shares) {
