@@ -205,8 +205,9 @@ contract USD3BuybackForkTest is Test {
     /// @dev Open withdraw capacity is never used in place of the repay, so the trade adds back the cash it takes even
     /// when the fence is released.
     function test_execute_repaysEvenWithOpenCapacity() public {
+        uint256 fence = usd3Admin.ringFencedLiquidity();
         vm.prank(TIMELOCK_24H);
-        usd3Admin.releaseRingFence(usd3Admin.ringFencedLiquidity());
+        usd3Admin.releaseRingFence(fence);
         uint256 sharesBefore = _facilityBorrowShares();
         uint256 drawableBefore = _drawableCash();
 
