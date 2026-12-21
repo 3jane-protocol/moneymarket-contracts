@@ -47,7 +47,8 @@ contract USD3MorphoUnwinder is IUSD3MorphoUnwinder {
 
     /// @param auction_ The redemption auction proxy; the only caller of `deliver`.
     /// @param market The Morpho Blue market loopers borrow on: the auction's USD3 as collateral, its USDC as loan.
-    /// @param maxDiscountBps_ Deepest discount to NAV accepted; `maxDiscountBps_ + lltv` must be below 100%.
+    /// @param maxDiscountBps_ Deepest discount to NAV accepted; nonzero, and `maxDiscountBps_ + lltv` must be below
+    /// 100%.
     constructor(
         address auction_,
         address morpho_,
@@ -59,7 +60,7 @@ contract USD3MorphoUnwinder is IUSD3MorphoUnwinder {
         if (market.collateralToken != address(a.usd3()) || market.loanToken != address(a.usdc())) {
             revert InvalidMarket();
         }
-        if (uint256(maxDiscountBps_) * 1e14 + market.lltv >= 1e18) revert InvalidDiscount();
+        if (maxDiscountBps_ == 0 || uint256(maxDiscountBps_) * 1e14 + market.lltv >= 1e18) revert InvalidDiscount();
         auction = auction_;
         MORPHO = IMorphoBlueMarket(morpho_);
         USDC = IERC20(market.loanToken);
