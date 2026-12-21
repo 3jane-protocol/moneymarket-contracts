@@ -12,12 +12,18 @@ import {ERC1967Utils} from "../../../../lib/openzeppelin/contracts/proxy/ERC1967
 import {IMorpho, Id, MarketParams} from "../../../../src/interfaces/IMorpho.sol";
 import {MarketParamsLib} from "../../../../src/libraries/MarketParamsLib.sol";
 import {USD3Buyback} from "../../../../src/usd3/USD3Buyback.sol";
+import {USD3 as USD3Strategy} from "../../../../src/usd3/USD3.sol";
 
 interface IUSD3Admin {
     function marketParams() external view returns (MarketParams memory);
     function releaseRingFence(uint256 assets) external;
     function ringFencedLiquidity() external view returns (uint256);
     function availableWithdrawLimit(address owner) external view returns (uint256);
+    function setRingFenceBypass(address account, bool enabled) external;
+}
+
+interface IVmEvmVersion {
+    function setEvmVersion(string calldata evm) external;
 }
 
 interface IFraxCustodian {
@@ -28,9 +34,10 @@ interface ICurvePool {
     function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) external returns (uint256);
 }
 
-/// @dev ETH_RPC_URL=<archive rpc> FOUNDRY_PROFILE=fork FOUNDRY_EVM_VERSION=cancun \
-///        forge test --match-contract USD3BuybackForkTest -vvv
-/// Cancun is required: the Aave pool behind waUSDC uses post-Shanghai opcodes.
+/// @dev ETH_RPC_URL=<archive rpc> FOUNDRY_PROFILE=fork forge test --match-contract USD3BuybackForkTest -vvv
+/// USD3 is upgraded to the current implementation and the buyback is on its ring-fence bypass list. The fork block's
+/// live fence (9.8M) sits far above USD3's drawable cash (~3.1M), so ordinary holders can withdraw nothing and the
+/// buyback trades through the bypass.
 contract USD3BuybackForkTest is Test {
     uint256 constant FORK_BLOCK = 26659742;
 
@@ -55,6 +62,8 @@ contract USD3BuybackForkTest is Test {
     USD3Buyback buyback;
     address executor = makeAddr("executor");
     address stranger = makeAddr("stranger");
+    address cashProbe = makeAddr("cashProbe");
+    IUSD3Admin usd3Admin = IUSD3Admin(address(USD3));
 
     function setUp() public {
         string memory rpc = vm.envOr("MAINNET_RPC_URL", string(""));
@@ -64,6 +73,9 @@ contract USD3BuybackForkTest is Test {
             return;
         }
         vm.createSelectFork(rpc, FORK_BLOCK);
+        // The Aave pool behind waUSDC uses Cancun opcodes; the fork profile defaults to Shanghai.
+        IVmEvmVersion(address(vm)).setEvmVersion("cancun");
+        _upgradeUsd3ToCurrent();
 
         address[] memory targets = new address[](2);
         targets[0] = FRAX_CUSTODIAN;
@@ -80,24 +92,34 @@ contract USD3BuybackForkTest is Test {
             )
         );
         deal(address(USDC), address(buyback), FUNDING);
+
+        // USD3 management is the 24h timelock.
+        vm.startPrank(TIMELOCK_24H);
+        usd3Admin.setRingFenceBypass(address(buyback), true);
+        usd3Admin.setRingFenceBypass(cashProbe, true);
+        vm.stopPrank();
+        assertGt(usd3Admin.ringFencedLiquidity(), _drawableCash(), "live fence above drawable cash");
+        assertEq(usd3Admin.availableWithdrawLimit(stranger), 0, "holders are fenced out");
     }
 
-    /// @dev Lowers the stale ring fence to exactly the cash USD3 can draw, so withdraw capacity is 0 until the repay.
-    function _releaseFence() internal {
-        IUSD3Admin usd3 = IUSD3Admin(address(USD3));
-        uint256 fence = usd3.ringFencedLiquidity();
+    function _upgradeUsd3ToCurrent() internal {
+        address proxyAdmin = address(uint160(uint256(vm.load(address(USD3), ERC1967Utils.ADMIN_SLOT))));
+        address newImpl = address(new USD3Strategy());
+        vm.prank(ProxyAdmin(proxyAdmin).owner());
+        ProxyAdmin(proxyAdmin).upgradeAndCall(ITransparentUpgradeableProxy(address(USD3)), newImpl, "");
+    }
 
-        // Measure drawable cash: with no fence (and zero floors) withdraw capacity equals it.
-        uint256 snap = vm.snapshotState();
-        vm.prank(TIMELOCK_24H);
-        usd3.releaseRingFence(fence);
-        uint256 cash = usd3.availableWithdrawLimit(address(0));
-        vm.revertToState(snap);
+    /// @dev USD3's drawable cash for a bypassed owner: the fence is not subtracted, the floors are.
+    function _drawableCash() internal view returns (uint256) {
+        return usd3Admin.availableWithdrawLimit(cashProbe);
+    }
 
-        vm.prank(TIMELOCK_24H);
-        usd3.releaseRingFence(fence - cash);
-        assertEq(usd3.ringFencedLiquidity(), cash, "fence equals drawable cash");
-        assertEq(usd3.availableWithdrawLimit(address(0)), 0, "no withdraw capacity before the repay");
+    /// @dev A trade repays at least the cash its redemption takes, so the cash the fence reserves is still there and
+    /// ordinary holders stay fenced out.
+    function _assertFencedCashUntouched(uint256 drawableBefore) internal view {
+        assertGe(_drawableCash(), drawableBefore, "trade never spends fenced cash");
+        assertLe(_drawableCash(), drawableBefore + 2_000, "trade leaves at most its rounding buffer");
+        assertEq(usd3Admin.availableWithdrawLimit(stranger), 0, "holders are still fenced out");
     }
 
     /// @dev Frax mints frxUSD 1:1 for USDC, then Curve swaps frxUSD -> USD3.
@@ -126,9 +148,9 @@ contract USD3BuybackForkTest is Test {
         }
     }
 
-    function test_execute_fraxRoute_repaysExactShortfallAndKeepsProfit() public {
-        _releaseFence();
+    function test_execute_fraxRoute_repaysRedemptionValueAndKeepsProfit() public {
         uint256 sharesBefore = _facilityBorrowShares();
+        uint256 drawableBefore = _drawableCash();
 
         vm.recordLogs();
         vm.prank(executor);
@@ -141,14 +163,14 @@ contract USD3BuybackForkTest is Test {
         assertEq(USDC.balanceOf(address(buyback)), FUNDING - USDC_IN - repaid + usdcOut, "proceeds kept");
         assertGe(usdcOut, USDC_IN + 1_000e6, "profit at least minProfit");
         assertEq(USD3.balanceOf(address(buyback)), 0, "all bought USD3 redeemed");
-        assertLe(IUSD3Admin(address(USD3)).availableWithdrawLimit(address(0)), 2_000, "no capacity left for others");
+        _assertFencedCashUntouched(drawableBefore);
         assertEq(USDC.allowance(address(buyback), FRAX_CUSTODIAN), 0, "approval reset");
         assertEq(FRXUSD.allowance(address(buyback), FRXUSD_USD3_POOL), 0, "approval reset");
     }
 
     /// @dev A different route needs only allowlisted targets and calldata, no upgrade.
     function test_execute_crvUsdRoute_afterAllowlisting() public {
-        _releaseFence();
+        uint256 drawableBefore = _drawableCash();
         vm.startPrank(TIMELOCK_24H);
         buyback.setAllowedTarget(USDC_CRVUSD_POOL, true);
         buyback.setAllowedTarget(FRXUSD_CRVUSD_POOL, true);
@@ -177,24 +199,28 @@ contract USD3BuybackForkTest is Test {
         uint256 usdcOut = buyback.execute(calls, USDC_IN, 500e6);
         assertGe(usdcOut, USDC_IN + 500e6, "profit at least minProfit");
         assertEq(USD3.balanceOf(address(buyback)), 0, "all bought USD3 redeemed");
+        _assertFencedCashUntouched(drawableBefore);
     }
 
-    function test_execute_usesExistingCapacityWithoutRepay() public {
-        IUSD3Admin usd3 = IUSD3Admin(address(USD3));
-        uint256 fence = usd3.ringFencedLiquidity();
+    /// @dev Open withdraw capacity is never used in place of the repay, so the trade adds back the cash it takes even
+    /// when the fence is released.
+    function test_execute_repaysEvenWithOpenCapacity() public {
         vm.prank(TIMELOCK_24H);
-        usd3.releaseRingFence(fence);
+        usd3Admin.releaseRingFence(usd3Admin.ringFencedLiquidity());
         uint256 sharesBefore = _facilityBorrowShares();
+        uint256 drawableBefore = _drawableCash();
 
+        vm.recordLogs();
         vm.prank(executor);
         uint256 usdcOut = buyback.execute(_fraxRoute(USDC_IN), USDC_IN, 1_000e6);
+        (, uint256 repaid) = _boughtFromLogs();
 
-        assertEq(_facilityBorrowShares(), sharesBefore, "no repay needed");
-        assertEq(USDC.balanceOf(address(buyback)), FUNDING - USDC_IN + usdcOut, "proceeds kept");
+        assertLt(_facilityBorrowShares(), sharesBefore, "facility debt repaid");
+        assertApproxEqAbs(repaid, usdcOut, 2_000, "repay sized to the redemption");
+        assertGe(_drawableCash(), drawableBefore, "trade never spends existing cash");
     }
 
     function test_execute_revertsBelowMinProfit() public {
-        _releaseFence();
         USD3Buyback.Call[] memory calls = _fraxRoute(USDC_IN);
 
         vm.prank(executor);
@@ -203,7 +229,6 @@ contract USD3BuybackForkTest is Test {
     }
 
     function test_execute_revertsAboveMaxUsdcIn() public {
-        _releaseFence();
         USD3Buyback.Call[] memory calls = _fraxRoute(USDC_IN);
 
         vm.prank(executor);
@@ -222,7 +247,6 @@ contract USD3BuybackForkTest is Test {
 
     /// @dev Minting frxUSD to someone else spends the USDC but buys no USD3, so the trade reverts.
     function test_execute_revertsWhenRouteSendsProceedsElsewhere() public {
-        _releaseFence();
         USD3Buyback.Call[] memory calls = new USD3Buyback.Call[](1);
         calls[0] = USD3Buyback.Call(
             FRAX_CUSTODIAN, USDC, USDC_IN, abi.encodeCall(IFraxCustodian.deposit, (USDC_IN, stranger))
@@ -234,12 +258,25 @@ contract USD3BuybackForkTest is Test {
         assertEq(USDC.balanceOf(address(buyback)), FUNDING, "nothing lost");
     }
 
-    /// @dev With the stale 9.8M fence in place, repaying the redemption value cannot clear the gap to cash.
-    function test_execute_revertsWithoutFenceRelease() public {
+    /// @dev Off the bypass list, the 9.8M fence blocks the redemption: repaying the redemption value cannot clear the
+    /// gap to cash.
+    function test_execute_revertsWithoutBypass() public {
+        vm.prank(TIMELOCK_24H);
+        usd3Admin.setRingFenceBypass(address(buyback), false);
         USD3Buyback.Call[] memory calls = _fraxRoute(USDC_IN);
 
         vm.prank(executor);
         vm.expectRevert("ERC4626: redeem more than max");
+        buyback.execute(calls, USDC_IN, 0);
+    }
+
+    /// @dev The bypass also covers anyone the buyback approves for its USD3, so a route can never approve USD3.
+    function test_execute_rejectsUsd3Approval() public {
+        USD3Buyback.Call[] memory calls = new USD3Buyback.Call[](1);
+        calls[0] = USD3Buyback.Call(FRXUSD_USD3_POOL, USD3, 1, "");
+
+        vm.prank(executor);
+        vm.expectRevert(abi.encodeWithSelector(USD3Buyback.InvalidApproveToken.selector, address(USD3)));
         buyback.execute(calls, USDC_IN, 0);
     }
 

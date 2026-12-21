@@ -12,20 +12,21 @@ interface IUSD3Redeem {
     function marketParams() external view returns (MarketParams memory);
     function redeem(uint256 shares, address receiver, address owner, uint256 maxLoss) external returns (uint256);
     function previewRedeem(uint256 shares) external view returns (uint256);
-    function availableWithdrawLimit(address owner) external view returns (uint256);
 }
 
 /// @title USD3Buyback
 /// @author 3Jane
 /// @custom:contact support@3jane.xyz
 /// @notice Holds USDC, buys USD3 below its share price through executor-supplied calls to owner-allowlisted targets,
-/// repays exactly the facility debt needed to open the USD3 withdraw capacity the redemption is missing, redeems the
-/// USD3 at its share price, and keeps the USDC proceeds. The trade must return at least the USDC it spent plus
-/// `minProfit`, whatever the calls do; the repay is spent on facility debt.
+/// repays facility debt equal to the redemption value of the USD3 bought, redeems the USD3 at its share price, and
+/// keeps the USDC proceeds. The trade must return at least the USDC it spent plus `minProfit`, whatever the calls do;
+/// the repay is spent on facility debt.
 /// @dev Deployed behind a TransparentUpgradeableProxy whose ProxyAdmin is owned by the 7d upgrade timelock. The owner
 /// (the 24h parameters timelock) allowlists call targets, sets the executor, transfers ownership and withdraws funds.
 /// The executor (a hot wallet) can only trade. Token approvals are made by the contract per call and reset to zero
-/// after it, and USDC, USD3, the Helper and this contract can never be targets. Storage is append-only across upgrades.
+/// after it, and USDC, USD3, the Helper and this contract can never be targets. The contract never approves its USD3.
+/// It is on USD3's ring-fence bypass list: each trade repays at least the cash its redemption takes, so the redemption
+/// never spends cash the fence reserves. Storage is append-only across upgrades.
 contract USD3Buyback is Initializable {
     using SafeERC20 for IERC20;
 
@@ -34,7 +35,7 @@ contract USD3Buyback is Initializable {
     IHelper public constant HELPER = IHelper(0x2A66F992bF227D2e50eF19EDD21503C3c4F3f682);
     address public constant FACILITY_BORROWER = 0x3Ff3ff33D20a086834A095ed6ed562c9e189291b;
 
-    /// @dev Extra USDC repaid on top of the computed shortfall to absorb USDC <-> waUSDC <-> USD3 share rounding.
+    /// @dev Extra USDC repaid on top of the redemption value to absorb USDC <-> waUSDC <-> USD3 share rounding.
     uint256 internal constant REPAY_ROUNDING_BUFFER = 1_000;
 
     /// @notice One step of the buy route. `approveToken` is approved to `target` for `approveAmount` before the call
@@ -60,6 +61,7 @@ contract USD3Buyback is Initializable {
     error NotExecutor();
     error ZeroAddress();
     error InvalidTarget(address target);
+    error InvalidApproveToken(address token);
     error TargetNotAllowed(address target);
     error ExceedsMaxUsdcIn(uint256 spent, uint256 maxUsdcIn);
     error InsufficientProfit(uint256 usdcOut, uint256 minUsdcOut);
@@ -84,10 +86,9 @@ contract USD3Buyback is Initializable {
         }
     }
 
-    /// @notice Runs `calls` to turn USDC into USD3, repays the facility debt needed to open the withdraw capacity the
-    /// redemption is missing, redeems all the USD3 bought, and keeps the USDC. One transaction, so the capacity is used
-    /// by this trade and left at about zero. The contract must hold the USDC the calls spend plus the repay, which is
-    /// at most the redemption value of the USD3 bought.
+    /// @notice Runs `calls` to turn USDC into USD3, repays facility debt equal to the redemption value of the USD3
+    /// bought, redeems it all, and keeps the USDC. The repay adds at least the cash the redemption takes, in the same
+    /// transaction. The contract must hold the USDC the calls spend plus the repay, about twice the buy.
     /// @param calls Buy route, e.g. a Frax frxUSD mint then a Curve frxUSD -> USD3 swap. Targets must be allowlisted.
     /// @param maxUsdcIn Most USDC the calls may spend.
     /// @param minProfit Minimum USDC gained over the USDC spent; the trade reverts below it. This is the only slippage
@@ -102,7 +103,10 @@ contract USD3Buyback is Initializable {
         for (uint256 i; i < calls.length; ++i) {
             Call calldata c = calls[i];
             if (!allowedTarget[c.target]) revert TargetNotAllowed(c.target);
-            if (c.approveAmount > 0) c.approveToken.forceApprove(c.target, c.approveAmount);
+            if (c.approveAmount > 0) {
+                if (c.approveToken == USD3) revert InvalidApproveToken(address(USD3));
+                c.approveToken.forceApprove(c.target, c.approveAmount);
+            }
             Address.functionCall(c.target, c.data);
             if (c.approveAmount > 0) c.approveToken.forceApprove(c.target, 0);
         }
@@ -113,14 +117,9 @@ contract USD3Buyback is Initializable {
         uint256 usd3 = USD3.balanceOf(address(this)) - usd3Before;
 
         IUSD3Redeem vault = IUSD3Redeem(address(USD3));
-        uint256 needed = vault.previewRedeem(usd3);
-        uint256 room = vault.availableWithdrawLimit(address(this));
-        uint256 repaid;
-        if (needed > room) {
-            repaid = needed - room + REPAY_ROUNDING_BUFFER;
-            USDC.forceApprove(address(HELPER), repaid);
-            HELPER.repay(vault.marketParams(), repaid, FACILITY_BORROWER, "");
-        }
+        uint256 repaid = vault.previewRedeem(usd3) + REPAY_ROUNDING_BUFFER;
+        USDC.forceApprove(address(HELPER), repaid);
+        HELPER.repay(vault.marketParams(), repaid, FACILITY_BORROWER, "");
 
         usdcOut = vault.redeem(usd3, address(this), address(this), 0);
         if (usdcOut < spent + minProfit) revert InsufficientProfit(usdcOut, spent + minProfit);
