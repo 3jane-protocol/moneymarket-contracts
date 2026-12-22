@@ -14,6 +14,7 @@ interface IUSD3 is IStrategy {
     event RingFenceConduitUpdated(address indexed conduit, bool enabled);
     event RingFencedLiquidityIncreased(address indexed conduit, uint256 assets, uint256 newTotal);
     event RingFenceReleased(uint256 assets, uint256 newTotal);
+    event RingFenceBypassUpdated(address indexed account, bool enabled);
     event MinDepositUpdated(uint256 newMinDeposit);
     event TrancheShareSynced(uint256 trancheShare);
 
@@ -34,6 +35,7 @@ interface IUSD3 is IStrategy {
     function supplyCapExempt(address account) external view returns (bool);
     function ringFenceConduit(address conduit) external view returns (bool);
     function ringFencedLiquidity() external view returns (uint256);
+    function ringFenceBypass(address account) external view returns (bool);
     function minDeposit() external view returns (uint256);
 
     /*//////////////////////////////////////////////////////////////
@@ -44,6 +46,7 @@ interface IUSD3 is IStrategy {
     function setSupplyCapExempt(address _account, bool _exempt) external;
     function setRingFenceConduit(address _conduit, bool _enabled) external;
     function releaseRingFence(uint256 _assets) external;
+    function setRingFenceBypass(address _account, bool _enabled) external;
     function setMinDeposit(uint256 _minDeposit) external;
 
     /*//////////////////////////////////////////////////////////////

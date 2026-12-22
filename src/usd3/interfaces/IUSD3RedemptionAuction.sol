@@ -26,6 +26,7 @@ interface IUSD3RedemptionAuction {
     event RootPosterSet(address indexed rootPoster);
     event IdleRecipientSet(address indexed recipient);
     event IdleWithdrawn(address indexed recipient, uint256 amount);
+    event Withdrawn(address indexed token, address indexed to, uint256 amount);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event Claimed(
         uint64 indexed round,
@@ -67,10 +68,11 @@ interface IUSD3RedemptionAuction {
     /// caller must have approved this contract for `shares` of USD3 and is paid here. For a source allocation the
     /// source must be allowlisted and set up by the caller (a Morpho looper authorizes `USD3MorphoUnwinder` on Morpho
     /// Blue); the payout goes to the source, which frees the shares, delivers them here and pays the caller the rest.
-    /// @dev Rejects a zero discount: with no spread, same-block redemptions can each leave USD3's live NAV a unit below
-    /// its recorded assets and trip the pending-loss check for later claims.
-    /// Reverts while USD3 has a loss `report()` has not recognised, and unless this contract holds at least the
-    /// NAV of `shares` plus `REPAY_MARGIN` (plus the payout for a source claim, which the redemption returns).
+    /// @dev Rejects a zero discount. Reverts unless this contract holds at least the NAV of `shares` plus
+    /// `REPAY_MARGIN` (plus the payout for a source claim, which the redemption returns), and while USD3 has a loss
+    /// `report()` has not recognised (`nav() + 2 < totalAssets()`). Several redemptions in one block, typically just
+    /// after `report()`, can trip that check through rounding whatever the discount, so later claims in that block
+    /// revert until interest accrues.
     /// @return payout USDC paid for the shares: their NAV less `discountBps`.
     function claim(uint64 round, uint256 shares, uint16 discountBps, address source, bytes32[] calldata proof)
         external
@@ -86,7 +88,8 @@ interface IUSD3RedemptionAuction {
     /// @notice Hands ownership to `newOwner` in one step. Owner only.
     function transferOwnership(address newOwner) external;
 
-    /// @notice Sends `amount` of `token` held here to `to`. Owner only; cannot take USDC owed as accrued spread.
+    /// @notice Sends `amount` of `token` held here to `to`, which cannot be zero. Owner only; cannot take USDC owed as
+    /// accrued spread.
     function withdraw(address token, address to, uint256 amount) external;
 
     /// @notice Sends `amount` of idle USDC (funding not owed as accrued spread), such as a closed round's unclaimed
@@ -126,11 +129,12 @@ interface IUSD3RedemptionAuction {
     /// @notice Base units of USDC each claim repays beyond the NAV of the shares it redeems.
     function REPAY_MARGIN() external view returns (uint256);
 
-    /// @notice The OpenZeppelin StandardMerkleTree leaf for an allocation, types
-    /// `(uint64,address,uint256,uint16,address)`.
+    /// @notice The OpenZeppelin StandardMerkleTree leaf for an allocation, bound to this chain and this auction, types
+    /// `(uint256,address,uint64,address,uint256,uint16,address)`: `(chainid, auction, round, holder, shares,
+    /// discountBps, source)`.
     function leaf(uint64 round, address holder, uint256 shares, uint16 discountBps, address source)
         external
-        pure
+        view
         returns (bytes32);
 
     function owner() external view returns (address);

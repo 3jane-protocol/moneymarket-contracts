@@ -152,7 +152,13 @@ abstract contract RedemptionAuctionFixture is Setup {
 
     function _leaf(uint256 i) internal view returns (bytes32) {
         Alloc memory a = book[i];
-        return keccak256(bytes.concat(keccak256(abi.encode(round, a.holder, a.shares, a.discountBps, a.source))));
+        return keccak256(
+            bytes.concat(
+                keccak256(
+                    abi.encode(block.chainid, address(auction), round, a.holder, a.shares, a.discountBps, a.source)
+                )
+            )
+        );
     }
 
     function _layer0() internal view returns (bytes32[] memory layer) {

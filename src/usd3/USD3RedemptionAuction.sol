@@ -215,10 +215,12 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
 
     /// @inheritdoc IUSD3RedemptionAuction
     function withdraw(address token, address to, uint256 amount) external onlyOwner {
+        if (to == address(0)) revert ZeroAddress();
         IERC20(token).safeTransfer(to, amount);
         if (token == address(usdc) && usdc.balanceOf(address(this)) < _storage().accruedSpread) {
             revert InsufficientFunds();
         }
+        emit Withdrawn(token, to, amount);
     }
 
     /// @inheritdoc IUSD3RedemptionAuction
@@ -229,10 +231,14 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
     /// @inheritdoc IUSD3RedemptionAuction
     function leaf(uint64 round, address holder, uint256 shares, uint16 discountBps, address source)
         public
-        pure
+        view
         returns (bytes32)
     {
-        return keccak256(bytes.concat(keccak256(abi.encode(round, holder, shares, discountBps, source))));
+        return keccak256(
+            bytes.concat(
+                keccak256(abi.encode(block.chainid, address(this), round, holder, shares, discountBps, source))
+            )
+        );
     }
 
     /// @inheritdoc IUSD3RedemptionAuction

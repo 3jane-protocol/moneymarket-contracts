@@ -407,9 +407,49 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         auction.withdraw(address(underlyingAsset), alice, 1_000e6);
 
         vm.prank(admin);
+        vm.expectRevert(IUSD3RedemptionAuction.ZeroAddress.selector);
+        auction.withdraw(address(underlyingAsset), address(0), 1_000e6);
+
+        vm.expectEmit(true, true, false, true, address(auction));
+        emit IUSD3RedemptionAuction.Withdrawn(address(underlyingAsset), admin, 1_000e6);
+        vm.prank(admin);
         auction.withdraw(address(underlyingAsset), admin, 1_000e6);
         assertEq(underlyingAsset.balanceOf(admin), 1_000e6);
         assertEq(_cash(), 0);
+    }
+
+    /// @dev A leaf commits to the chain and the auction, so a proof for one auction cannot be used on another.
+    function test_leafIsBoundToChainAndAuction() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        bytes32 here = auction.leaf(round, alice, 1_000_000e6, 200, address(0));
+        assertEq(here, _leaf(a), "leaf matches the off-chain encoding");
+
+        USD3RedemptionAuction other = USD3RedemptionAuction(
+            address(
+                new TransparentUpgradeableProxy(
+                    address(auctionImpl),
+                    auctionProxyOwner,
+                    abi.encodeCall(USD3RedemptionAuction.initialize, (admin, origination, poster))
+                )
+            )
+        );
+        assertTrue(other.leaf(round, alice, 1_000_000e6, 200, address(0)) != here, "other auction, other leaf");
+
+        vm.chainId(block.chainid + 1);
+        assertTrue(auction.leaf(round, alice, 1_000_000e6, 200, address(0)) != here, "other chain, other leaf");
+        vm.chainId(block.chainid - 1);
+
+        // This auction's root posted on the other auction does not verify there.
+        _allocate(bob, 500_000e6, 100, false);
+        bytes32 root = _root();
+        vm.prank(poster);
+        other.openRound(round, root, uint64(block.timestamp + 1 days));
+        bytes32[] memory proof = _proof(a);
+        vm.prank(alice);
+        usd3.approve(address(other), type(uint256).max);
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuction.InvalidProof.selector);
+        other.claim(round, 1_000_000e6, 200, address(0), proof);
     }
 
     function test_unwinderRejectsOtherMarkets() public {
@@ -425,6 +465,9 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         new USD3MorphoUnwinder(address(auction), address(morpho), params, 850);
         vm.expectRevert(IUSD3MorphoUnwinder.InvalidDiscount.selector);
         new USD3MorphoUnwinder(address(auction), address(morpho), params, 10_000);
+        // A zero floor would reject every looper claim.
+        vm.expectRevert(IUSD3MorphoUnwinder.InvalidDiscount.selector);
+        new USD3MorphoUnwinder(address(auction), address(morpho), params, 0);
 
         USD3MorphoUnwinder u = new USD3MorphoUnwinder(address(auction), address(morpho), params, 849);
         assertEq(u.maxDiscountBps(), 849);
