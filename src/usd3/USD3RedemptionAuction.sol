@@ -106,7 +106,6 @@ contract USD3RedemptionAuction is IUSD3RedemptionAuction, Initializable {
         AuctionStorage storage $ = _storage();
         Round memory r = $.rounds[round];
         if (block.timestamp > r.deadline) revert ClaimPeriodOver();
-        if (discountBps == 0) revert ZeroDiscount();
         bytes32 node = leaf(round, msg.sender, shares, discountBps, source);
         if (!MerkleProof.verifyCalldata(proof, r.root, node)) revert InvalidProof();
         if ($.claimed[node]) revert AlreadyClaimed();

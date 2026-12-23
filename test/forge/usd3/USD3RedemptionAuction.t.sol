@@ -172,13 +172,33 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
         _claim(a);
     }
 
-    function test_rejectsZeroDiscount() public {
-        uint256 i = _allocate(alice, 1_000_000e6, 0, false);
+    function test_zeroDiscountWalletClaimPaysTheFullNav() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 0, false);
         _open();
-        bytes32[] memory proof = _proof(i);
-        vm.prank(alice);
-        vm.expectRevert(IUSD3RedemptionAuction.ZeroDiscount.selector);
-        auction.claim(round, 1_000_000e6, 0, address(0), proof);
+
+        uint256 nav = strategy.previewRedeem(1_000_000e6);
+        uint256 cashBefore = _cash();
+
+        assertEq(_claim(a), nav);
+
+        assertEq(underlyingAsset.balanceOf(alice), nav, "paid the full NAV");
+        assertEq(auction.accruedSpread(), 0, "no spread");
+        assertEq(cashBefore - _cash(), nav + auction.REPAY_MARGIN(), "auction spent the NAV plus the repay margin");
+    }
+
+    function test_zeroDiscountLooperClaimPaysTheFullNav() public {
+        uint256 l = _allocate(looper, COLLATERAL, 0, true);
+        _open();
+        vm.prank(looper);
+        morpho.setAuthorization(address(unwinder), true);
+
+        uint256 nav = strategy.previewRedeem(COLLATERAL);
+
+        assertEq(_claim(l), nav);
+
+        assertEq(morpho.borrowAssets(params, looper), 0, "debt fully repaid");
+        assertEq(underlyingAsset.balanceOf(looper), nav, "looper ends with the full NAV");
+        assertEq(auction.accruedSpread(), 0, "no spread");
     }
 
     function test_rejectsAfterDeadline() public {
@@ -757,7 +777,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     /// @dev Any bypassed claim, whatever its size, discount or source, changes USD3's drawable cash only by the repay
     /// margin it leaves behind.
     function testFuzz_bypassedClaimNeverSpendsFencedCash(uint256 shares, uint16 discountBps, bool onMorpho) public {
-        discountBps = uint16(bound(discountBps, 1, onMorpho ? MAX_LOOPER_DISCOUNT_BPS : 5_000));
+        discountBps = uint16(bound(discountBps, 0, onMorpho ? MAX_LOOPER_DISCOUNT_BPS : 5_000));
         shares = bound(shares, 1e6, onMorpho ? COLLATERAL : SHARES);
         _fenceAboveCash();
         _bypassAuction();
@@ -827,7 +847,7 @@ contract USD3RedemptionAuctionTest is RedemptionAuctionFixture {
     function testFuzz_cashConservation(uint256 shares, uint16 discountBps, bool onMorpho) public {
         // Loopers stay within the unwinder's floor, which is below 1 - LLTV, so a partial sale from a 90% LTV
         // position remains healthy.
-        discountBps = uint16(bound(discountBps, 1, onMorpho ? MAX_LOOPER_DISCOUNT_BPS : 5_000));
+        discountBps = uint16(bound(discountBps, 0, onMorpho ? MAX_LOOPER_DISCOUNT_BPS : 5_000));
         shares = bound(shares, 1e6, onMorpho ? COLLATERAL : SHARES);
         address holder = onMorpho ? looper : alice;
         uint256 i = _allocate(holder, shares, discountBps, onMorpho);
