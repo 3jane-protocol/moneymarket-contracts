@@ -29,12 +29,10 @@ abstract contract RingFenceBypassUpgradeBase is TimelockHelper {
     address internal constant UPGRADE_TIMELOCK_7D = 0x3D3C41419Ab401cd25055E8f9421D7D96d887885;
     address internal constant TIMELOCK_24H = 0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2;
 
-    /// @dev USD3RedemptionAuction proxy from `script/deploy/usd3/DeployUSD3RedemptionAuction.s.sol`. Set after
-    /// deployment, before scheduling the listing.
-    address internal constant AUCTION_PROXY = address(0);
-    /// @dev USD3Buyback proxy from `script/deploy/usd3/DeployUSD3Buyback.s.sol`. Set after deployment, before
-    /// scheduling the listing.
-    address internal constant BUYBACK_PROXY = address(0);
+    /// @dev USD3RedemptionAuction proxy deployed by `script/deploy/usd3/DeployUSD3RedemptionAuction.s.sol`.
+    address internal constant AUCTION_PROXY = 0xeaA92AB3Ffdfa7fC6F191fFa78633B1dd8020c01;
+    /// @dev USD3Buyback proxy deployed by `script/deploy/usd3/DeployUSD3Buyback.s.sol`.
+    address internal constant BUYBACK_PROXY = 0xC755C71266307463f39d20a543EC102AF50Af36a;
 
     /// @dev The implementation is deployed through the deterministic CREATE2 factory with this salt, so its address
     /// follows from the compiled bytecode and needs no input.
@@ -72,7 +70,6 @@ abstract contract RingFenceBypassUpgradeBase is TimelockHelper {
         require(IRingFenceBypassUSD3(USD3_PROXY).management() == TIMELOCK_24H, "USD3 management is not 24h timelock");
         require(getMinDelay(TIMELOCK_24H) == ONE_DAY_DELAY, "24h timelock delay mismatch");
         _requireSafeProposer(TIMELOCK_24H);
-        require(AUCTION_PROXY != address(0) && BUYBACK_PROXY != address(0), "set AUCTION_PROXY and BUYBACK_PROXY");
         require(AUCTION_PROXY.code.length > 0 && BUYBACK_PROXY.code.length > 0, "listed proxy has no code");
         require(IOwned(AUCTION_PROXY).owner() == TIMELOCK_24H, "auction owner is not 24h timelock");
         require(IOwned(BUYBACK_PROXY).owner() == TIMELOCK_24H, "buyback owner is not 24h timelock");

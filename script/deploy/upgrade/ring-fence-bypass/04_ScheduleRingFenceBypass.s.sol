@@ -14,7 +14,7 @@ import {RingFenceBypassUpgradeBase} from "./RingFenceBypassUpgradeBase.s.sol";
  * @notice Schedule `setRingFenceBypass(AUCTION_PROXY, true)` and `setRingFenceBypass(BUYBACK_PROXY, true)` on the 24h
  *         timelock through the Main Safe. Can be scheduled while the USD3 upgrade is still pending; it can only execute
  *         after the upgrade, since the function does not exist before it.
- * @dev Set AUCTION_PROXY and BUYBACK_PROXY in RingFenceBypassUpgradeBase first. Usage:
+ * @dev Usage:
  *      FOUNDRY_PROFILE=script WALLET_TYPE=local SAFE_PROPOSER_PRIVATE_KEY=<private-key> forge script \
  *        script/deploy/upgrade/ring-fence-bypass/04_ScheduleRingFenceBypass.s.sol --sig "run(bool)" false \
  *        --rpc-url mainnet
