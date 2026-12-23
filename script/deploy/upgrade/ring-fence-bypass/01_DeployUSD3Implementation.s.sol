@@ -30,6 +30,6 @@ contract DeployUSD3Implementation is Script, RingFenceBypassUpgradeBase {
         console2.log("USD3 implementation:", impl);
         console2.log("Runtime size (bytes):", impl.code.length);
         console2.log("Runtime code hash:", vm.toString(impl.codehash));
-        console2.log("Next: 02_ScheduleUSD3Upgrade.s.sol");
+        console2.log("Next: 02_GenerateSafeBundles.s.sol");
     }
 }
