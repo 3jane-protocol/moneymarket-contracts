@@ -170,7 +170,7 @@ Targeted local command for LCC changes:
 - A posted repayment obligation or nonzero `minBorrow` on the borrower can make claims revert, and total claims are capped by the borrower's debt.
 - Each claim repays through `Helper.repay`, which wraps `repaid` into waUSDC and reaches `MorphoCredit._beforeRepay`. Claims therefore revert while the market is frozen (no payment cycle, or the next cycle is overdue; `MorphoCredit._isMarketFrozen`) and while the waUSDC deposit reverts (Aave USDC supply cap reached, or waUSDC paused), even when USD3 holds idle cash.
 - `claim` uses USD3's `nav() + 2 < totalAssets()` pending-loss predicate, and each USD3 redeem can lower `nav()` up to about two units more than `totalAssets`. A few claims or small USD3 withdrawals in one block, typically just after `report()`, can trip it, so later claims in that block revert `PendingLoss` until interest accrues. A nonzero discount does not prevent this, because the spread stays in the auction until `sweepSpread`.
-- Posted leaves must carry `1 <= discountBps < 10000`: `claim` rejects only zero, a leaf at 10000 pays nothing and one above 10000 makes `quote` revert.
+- Posted leaves must carry `discountBps < 10000`: a leaf at 10000 pays nothing and one above 10000 makes `quote` revert. A zero discount pays the full NAV and accrues no spread.
 - `REPAY_MARGIN` (10 base units) covers the repayment's three round-downs into USD3 and must stay ≥ ceil(waUSDC rate) + 1.
 - Each unwinder's `maxDiscountBps` must be at least the deepest discount the auction fills for that source.
 - The unwinder's price floor rounds down, so a leaf of one or two shares can pay the looper zero or one base unit. Do not post sub-dust leaves for a source.

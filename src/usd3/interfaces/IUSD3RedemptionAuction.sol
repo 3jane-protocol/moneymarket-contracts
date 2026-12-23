@@ -45,7 +45,6 @@ interface IUSD3RedemptionAuction {
     error UnknownSource();
     error ShortDelivery();
     error InvalidRound();
-    error ZeroDiscount();
     error RoundAlreadyOpened();
     error ClaimPeriodOver();
     error AlreadyClaimed();
@@ -68,7 +67,7 @@ interface IUSD3RedemptionAuction {
     /// caller must have approved this contract for `shares` of USD3 and is paid here. For a source allocation the
     /// source must be allowlisted and set up by the caller (a Morpho looper authorizes `USD3MorphoUnwinder` on Morpho
     /// Blue); the payout goes to the source, which frees the shares, delivers them here and pays the caller the rest.
-    /// @dev Rejects a zero discount. Reverts unless this contract holds at least the NAV of `shares` plus
+    /// @dev Reverts unless this contract holds at least the NAV of `shares` plus
     /// `REPAY_MARGIN` (plus the payout for a source claim, which the redemption returns), and while USD3 has a loss
     /// `report()` has not recognised (`nav() + 2 < totalAssets()`). Several redemptions in one block, typically just
     /// after `report()`, can trip that check through rounding whatever the discount, so later claims in that block
