@@ -61,9 +61,9 @@ contract DeployUSD3RedemptionAuction is Script {
 
         USD3RedemptionAuction auction = USD3RedemptionAuction(proxy);
         auction.setSource(unwinder, true);
-        auction.setIdleRecipient(SEAL_SAFE);
+        auction.setIdleRecipient(_idleRecipient());
         auction.setSpreadRecipient(SEAL_SAFE);
-        auction.setOperator(OPERATOR);
+        auction.setOperator(_operator());
         auction.transferOwnership(TIMELOCK_24H);
         vm.stopBroadcast();
 
@@ -94,8 +94,8 @@ contract DeployUSD3RedemptionAuction is Script {
         require(auction.owner() == TIMELOCK_24H, "owner mismatch");
         require(auction.borrower() == ORIGINATION, "borrower mismatch");
         require(auction.rootPoster() == SEAL_SAFE, "root poster mismatch");
-        require(auction.operator() == OPERATOR, "operator mismatch");
-        require(auction.idleRecipient() == SEAL_SAFE, "idle recipient mismatch");
+        require(auction.operator() == _operator(), "operator mismatch");
+        require(auction.idleRecipient() == _idleRecipient(), "idle recipient mismatch");
         require(auction.spreadRecipient() == SEAL_SAFE, "spread recipient mismatch");
         require(auction.isSource(unwinder), "unwinder not a source");
 
@@ -103,6 +103,14 @@ contract DeployUSD3RedemptionAuction is Script {
         require(u.auction() == proxy, "unwinder auction mismatch");
         require(u.marketId() == USD3_USDC_MARKET, "unwinder market mismatch");
         require(u.maxDiscountBps() == MAX_DISCOUNT_BPS, "unwinder discount mismatch");
+    }
+
+    function _operator() internal pure virtual returns (address) {
+        return OPERATOR;
+    }
+
+    function _idleRecipient() internal pure virtual returns (address) {
+        return SEAL_SAFE;
     }
 
     function _marketParams() private pure returns (IMorphoBlueMarket.MarketParams memory) {

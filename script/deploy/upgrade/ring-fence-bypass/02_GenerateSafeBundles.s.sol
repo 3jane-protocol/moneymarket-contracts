@@ -10,15 +10,16 @@ interface ISafeNonce {
 
 /**
  * @title GenerateSafeBundles
- * @notice Writes the four Main Safe transactions for the ring-fence bypass as Safe Transaction Builder files, then
- *         simulates them in order on a fork as the Safe:
+ * @notice Writes the Main Safe transactions for the ring-fence bypass still to do as Safe Transaction Builder files,
+ *         then simulates them in order on a fork as the Safe:
  *
- *           output/ring-fence-bypass/ethereum-nonce-<n>-schedule-usd3-upgrade-7d.json        now
- *           output/ring-fence-bypass/ethereum-nonce-<n+1>-schedule-ring-fence-bypass-24h.json now
- *           output/ring-fence-bypass/ethereum-nonce-<n+2>-execute-usd3-upgrade-7d.json        >= 7 days after n
- *           output/ring-fence-bypass/ethereum-nonce-<n+3>-execute-ring-fence-bypass-24h.json  after n+2
+ *           ethereum-nonce-<n>-schedule-usd3-upgrade-7d.json          now (skipped once the upgrade is scheduled)
+ *           ethereum-nonce-<n>-schedule-ring-fence-bypass-24h.json    now
+ *           ethereum-nonce-<n>-execute-usd3-upgrade-7d.json           once the 7 days have passed
+ *           ethereum-nonce-<n>-execute-ring-fence-bypass-24h.json     after the upgrade
  *
- *         `n` is the Safe's current nonce: the nonce each bundle executes at if nothing else lands first. The
+ *         Files go to output/ring-fence-bypass/, numbered from the Safe's current nonce: the nonce each bundle
+ *         executes at if nothing else lands first. The
  *         listing cannot execute before the upgrade, since `setRingFenceBypass` does not exist until then; the
  *         simulation checks that too. No key is needed: Safe owners import the files in the Transaction Builder.
  * @dev Usage (after 01_DeployUSD3Implementation):
@@ -32,25 +33,31 @@ contract GenerateSafeBundles is Script, RingFenceBypassUpgradeBase {
         _requireUpgradeTopology();
         _requireListingTopology();
         address impl = _requireImplDeployed();
-        require(!isOperation(UPGRADE_TIMELOCK_7D, _upgradeOperationId()), "upgrade already scheduled");
-        require(!isOperation(TIMELOCK_24H, _listingOperationId()), "listing already scheduled");
+        require(!_upgraded(), "USD3 already upgraded");
+        bytes32 upgradeId = _upgradeOperationId();
+        bytes32 listingId = _listingOperationId();
+        require(!isOperation(TIMELOCK_24H, listingId), "listing already scheduled");
+        bool upgradeScheduled = isOperation(UPGRADE_TIMELOCK_7D, upgradeId);
 
         (bytes memory scheduleUpgrade, bytes memory executeUpgrade) = _upgradeCalls();
         (bytes memory scheduleListing, bytes memory executeListing) = _listingCalls();
 
         uint256 n = ISafeNonce(SAFE_ADDRESS).nonce();
         vm.createDir(DIR, true);
-        _write(n, "schedule-usd3-upgrade-7d", UPGRADE_TIMELOCK_7D, scheduleUpgrade);
-        _write(n + 1, "schedule-ring-fence-bypass-24h", TIMELOCK_24H, scheduleListing);
-        _write(n + 2, "execute-usd3-upgrade-7d", UPGRADE_TIMELOCK_7D, executeUpgrade);
-        _write(n + 3, "execute-ring-fence-bypass-24h", TIMELOCK_24H, executeListing);
+        if (!upgradeScheduled) _write(n++, "schedule-usd3-upgrade-7d", UPGRADE_TIMELOCK_7D, scheduleUpgrade);
+        _write(n++, "schedule-ring-fence-bypass-24h", TIMELOCK_24H, scheduleListing);
+        _write(n++, "execute-usd3-upgrade-7d", UPGRADE_TIMELOCK_7D, executeUpgrade);
+        _write(n, "execute-ring-fence-bypass-24h", TIMELOCK_24H, executeListing);
 
         console2.log("USD3 implementation:", impl);
-        console2.log("Upgrade operation id:", vm.toString(_upgradeOperationId()));
-        console2.log("Listing operation id:", vm.toString(_listingOperationId()));
+        console2.log("Upgrade operation id:", vm.toString(upgradeId));
+        console2.log("Listing operation id:", vm.toString(listingId));
+        if (upgradeScheduled) {
+            console2.log("Upgrade already scheduled, ready at:", getOperationTimestamp(UPGRADE_TIMELOCK_7D, upgradeId));
+        }
 
-        _simulate(scheduleUpgrade, scheduleListing, executeUpgrade, executeListing);
-        console2.log("PASS: schedule both -> listing blocked until upgrade -> 7d -> upgrade -> listing");
+        _simulate(upgradeScheduled, scheduleUpgrade, scheduleListing, executeUpgrade, executeListing);
+        console2.log("PASS: schedule -> listing blocked until upgrade -> upgrade -> listing");
     }
 
     function _upgradeCalls() private pure returns (bytes memory schedule, bytes memory execute) {
@@ -83,21 +90,25 @@ contract GenerateSafeBundles is Script, RingFenceBypassUpgradeBase {
     }
 
     function _simulate(
+        bool upgradeScheduled,
         bytes memory scheduleUpgrade,
         bytes memory scheduleListing,
         bytes memory executeUpgrade,
         bytes memory executeListing
     ) private {
-        uint256 t0 = block.timestamp;
-        _asSafe(UPGRADE_TIMELOCK_7D, scheduleUpgrade);
+        if (!upgradeScheduled) _asSafe(UPGRADE_TIMELOCK_7D, scheduleUpgrade);
         _asSafe(TIMELOCK_24H, scheduleListing);
+        uint256 upgradeReady = getOperationTimestamp(UPGRADE_TIMELOCK_7D, _upgradeOperationId());
+        uint256 listingReady = getOperationTimestamp(TIMELOCK_24H, _listingOperationId());
 
-        vm.warp(t0 + ONE_DAY_DELAY + 1);
-        vm.prank(SAFE_ADDRESS);
-        (bool early,) = TIMELOCK_24H.call(executeListing);
-        require(!early, "SIM FAILED: listing executed before the upgrade");
+        if (listingReady < upgradeReady) {
+            vm.warp(listingReady);
+            vm.prank(SAFE_ADDRESS);
+            (bool early,) = TIMELOCK_24H.call(executeListing);
+            require(!early, "SIM FAILED: listing executed before the upgrade");
+        }
 
-        vm.warp(t0 + SEVEN_DAY_DELAY + 1);
+        vm.warp(upgradeReady > listingReady ? upgradeReady : listingReady);
         _asSafe(UPGRADE_TIMELOCK_7D, executeUpgrade);
         require(_upgraded(), "SIM FAILED: USD3 not upgraded");
         _asSafe(TIMELOCK_24H, executeListing);

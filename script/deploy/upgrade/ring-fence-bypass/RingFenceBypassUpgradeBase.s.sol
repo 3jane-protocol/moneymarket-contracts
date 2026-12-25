@@ -29,8 +29,8 @@ abstract contract RingFenceBypassUpgradeBase is TimelockHelper {
     address internal constant UPGRADE_TIMELOCK_7D = 0x3D3C41419Ab401cd25055E8f9421D7D96d887885;
     address internal constant TIMELOCK_24H = 0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2;
 
-    /// @dev USD3RedemptionAuction proxy deployed by `script/deploy/usd3/DeployUSD3RedemptionAuction.s.sol`.
-    address internal constant AUCTION_PROXY = 0xeaA92AB3Ffdfa7fC6F191fFa78633B1dd8020c01;
+    /// @dev USD3RedemptionAuction proxy deployed by `script/deploy/usd3/RedeployUSD3RedemptionAuction.s.sol`.
+    address internal constant AUCTION_PROXY = 0xc0a85920209F764e3C04d1db00B05313b9b8591e;
     /// @dev USD3Buyback proxy deployed by `script/deploy/usd3/DeployUSD3Buyback.s.sol`.
     address internal constant BUYBACK_PROXY = 0xC755C71266307463f39d20a543EC102AF50Af36a;
 
