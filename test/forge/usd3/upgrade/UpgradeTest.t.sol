@@ -33,9 +33,10 @@ contract UpgradeTest is Setup {
     // Test amounts
     uint256 public constant DEPOSIT_AMOUNT = 100_000e6;
 
-    // USD3 appends ring-fence state at storage slots 64 and 65 after the frozen upgrade layout.
+    // USD3 appends ring-fence state at storage slots 64 to 66 after the frozen upgrade layout.
     uint256 internal constant RING_FENCE_CONDUIT_SLOT = 64;
     uint256 internal constant RING_FENCED_LIQUIDITY_SLOT = 65;
+    uint256 internal constant RING_FENCE_BYPASS_SLOT = 66;
 
     function setUp() public override {
         // Call parent setup which properly initializes everything including USD3 strategy
@@ -390,6 +391,11 @@ contract UpgradeTest is Setup {
             1e6,
             "ringFencedLiquidity slot"
         );
+
+        vm.prank(management);
+        usd3Strategy.setRingFenceBypass(alice, true);
+        bytes32 ringFenceBypassSlot = keccak256(abi.encode(alice, RING_FENCE_BYPASS_SLOT));
+        assertEq(uint256(vm.load(address(usd3Strategy), ringFenceBypassSlot)), 1, "ringFenceBypass slot");
     }
 
     function test_shareCalculationStability() public {
