@@ -7,6 +7,54 @@ import {USD3} from "../../../src/usd3/USD3.sol";
 import {USD3RedemptionAuctionV2} from "../../../src/usd3/USD3RedemptionAuctionV2.sol";
 import {IUSD3RedemptionAuctionV2} from "../../../src/usd3/interfaces/IUSD3RedemptionAuctionV2.sol";
 import {Initializable} from "../../../lib/openzeppelin/contracts/proxy/utils/Initializable.sol";
+import {IERC20} from "../../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+/// @dev A contract holder with a loop that claims from inside its own Morpho Blue flash loan, or claims twice in one
+/// transaction.
+contract FlashClaimer {
+    USD3RedemptionAuctionV2 internal immutable auction;
+    MockMorphoBlue internal immutable morpho;
+    IERC20 internal immutable usdc;
+
+    uint64 internal round;
+    uint256 internal allocation;
+    uint16 internal discountBps;
+    address internal source;
+    uint256 internal shares;
+    bytes32[] internal proof;
+
+    constructor(USD3RedemptionAuctionV2 auction_, MockMorphoBlue morpho_, IERC20 usdc_) {
+        auction = auction_;
+        morpho = morpho_;
+        usdc = usdc_;
+    }
+
+    function set(
+        uint64 round_,
+        uint256 allocation_,
+        uint16 discountBps_,
+        address source_,
+        uint256 shares_,
+        bytes32[] memory proof_
+    ) external {
+        (round, allocation, discountBps, source, shares, proof) =
+        (round_, allocation_, discountBps_, source_, shares_, proof_);
+    }
+
+    function claimInsideFlashLoan(uint256 outer) external {
+        morpho.flashLoan(address(usdc), outer, "");
+    }
+
+    function onMorphoFlashLoan(uint256 assets, bytes calldata) external {
+        auction.claim(round, allocation, discountBps, source, shares, proof);
+        usdc.approve(address(morpho), assets);
+    }
+
+    function claimTwice() external {
+        auction.claim(round, allocation, discountBps, source, shares, proof);
+        auction.claim(round, allocation, discountBps, source, shares, proof);
+    }
+}
 
 contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
     address internal alice = makeAddr("v2-alice");
@@ -438,6 +486,173 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
     }
 
     /*//////////////////////////////////////////////////////////////
+                         PRODUCTION CONDITIONS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev USD3's price per share rises during the week, so a cap sized to the NAV at posting is too small for the
+    /// last claim. The cap needs headroom.
+    function test_roundCapSizedAtPostingRevertsLastClaimAfterPpsRises() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 100, false);
+        uint256 b = _allocate(bob, 1_000_000e6, 100, false);
+        uint256 l = _allocate(looper, COLLATERAL, 100, true);
+        _open();
+        uint256 navAtPosting = strategy.previewRedeem(1_000_000e6) * 2 + strategy.previewRedeem(COLLATERAL);
+        vm.prank(admin);
+        auction.setRoundCap(navAtPosting);
+
+        uint256 ppsBefore = strategy.convertToAssets(1e6);
+        _raisePps(50);
+        assertGt(strategy.convertToAssets(1e6), ppsBefore, "pps rose");
+
+        _claim(a);
+        _claim(l);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.RoundCapExceeded.selector);
+        _claim(b);
+
+        vm.prank(admin);
+        auction.setRoundCap(navAtPosting * 101 / 100);
+        _claim(b);
+    }
+
+    /// @dev Right after `report()`, each redemption rounds live NAV down, so only a few claims fit in that block before
+    /// USD3's pending-loss predicate trips. Later blocks clear.
+    function test_sameBlockClaimsAfterReportUntilPendingLoss() public {
+        waUSDC.setRate(1.123456789123456789123456789e27);
+        for (uint256 i; i < 20; ++i) {
+            _allocate(makeAddr(string.concat("v2-sb-", vm.toString(i))), 10_000e6 + i * 7_777, 50, false);
+        }
+        for (uint256 i; i < 20; ++i) {
+            _fundHolder(book[i].holder, book[i].shares);
+        }
+        _open();
+        vm.prank(keeper);
+        strategy.report();
+
+        uint256 ok;
+        for (uint256 i; i < 20; ++i) {
+            if (strategy.nav() + 2 < strategy.totalAssets()) break;
+            _claim(i);
+            ++ok;
+        }
+        assertGe(ok, 1, "first claim after a report clears");
+        if (ok < 20) {
+            vm.expectRevert(IUSD3RedemptionAuctionV2.PendingLoss.selector);
+            _claim(ok);
+            vm.roll(block.number + 1);
+            vm.prank(keeper);
+            strategy.report();
+            _claim(ok);
+        }
+    }
+
+    /// @dev A claim whose NAV equals USD3's drawable cash exactly still clears with `maxLoss` 0.
+    function test_claimDrainingExactlyAllDrawableCash() public {
+        address whale = makeAddr("v2-vaultHolder");
+        uint256 cash = _drawableCash();
+        uint256 s = strategy.convertToShares(cash);
+        while (strategy.previewRedeem(s + 1) <= cash) ++s;
+        uint256 w = _allocate(whale, s, 100, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        _claim(w);
+        assertLe(_drawableCash(), 1, "cash drained");
+    }
+
+    /// @dev V1's repayment reverted while MorphoCredit was frozen or paused; V2 only redeems, so claims still clear.
+    function test_claimsWorkWhileCreditMarketFrozenOrProtocolPaused() public {
+        uint256 a = _allocate(alice, 500_000e6, 100, false);
+        uint256 l = _allocate(looper, COLLATERAL, 100, true);
+        _open();
+        testProtocolConfig.setConfig(keccak256("IS_PAUSED"), 1);
+        vm.warp(block.timestamp + 20 hours);
+        _claim(a);
+        _claim(l);
+    }
+
+    /// @dev Odd sizes at every discount edge with a non-unit waUSDC rate: the round draws exactly the NAV and the
+    /// spread is never negative.
+    function test_oddSizesEveryDiscountSpreadNonNegative() public {
+        waUSDC.setRate(1.0731234567891234567891e27);
+        vm.prank(keeper);
+        strategy.report();
+        _raisePps(37);
+        uint16[5] memory ds = [uint16(0), 1, 333, 799, 800];
+        for (uint256 i; i < ds.length; ++i) {
+            _allocate(alice, 1e6 + 7 * i + 3, ds[i], false);
+            _allocate(looper, 1_234_567 + 11 * i, ds[i], true);
+        }
+        _open();
+        for (uint256 i; i < book.length; ++i) {
+            uint256 before = _auctionUsdc();
+            (,, uint256 drawnBefore) = auction.rounds(round);
+            uint256 nav = strategy.previewRedeem(book[i].shares);
+            uint256 payout = _claim(i);
+            (,, uint256 drawnAfter) = auction.rounds(round);
+            assertEq(drawnAfter - drawnBefore, nav, "drawn is the NAV");
+            assertEq(_auctionUsdc() - before, nav - payout, "spread");
+            vm.roll(block.number + 1);
+        }
+    }
+
+    /// @dev A looper pushed above the borrow limit by a recognised loss cannot sell part of the loop (Morpho's health
+    /// check), but can sell all of it.
+    function test_unhealthyLooperOnlyFullExit() public {
+        address sick = makeAddr("v2-sick");
+        uint256 coll = 1_000_000e6;
+        _fundHolder(sick, coll);
+        vm.startPrank(sick);
+        usd3.approve(address(morpho), coll);
+        morpho.supplyCollateral(params, coll, sick);
+        morpho.borrow(params, strategy.convertToAssets(coll) * 915 / 1000, sick, sick);
+        morpho.setAuthorization(address(unwinder), true);
+        vm.stopPrank();
+        uint256 s = _allocate(sick, coll, 100, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        waUSDC.setSharePrice(waUSDC.convertToAssets(1e6) * 985 / 1000);
+        vm.prank(keeper);
+        strategy.report();
+        vm.expectRevert(MockMorphoBlue.Unhealthy.selector);
+        _claimPart(s, address(unwinder), 100_000e6);
+        _claim(s);
+    }
+
+    /// @dev The flash-loan guard holds when the claimer is itself inside a Morpho Blue flash loan.
+    function test_claimFromInsideAnOuterMorphoFlashLoan() public {
+        FlashClaimer fc = new FlashClaimer(auction, morpho, IERC20(address(underlyingAsset)));
+        _openLoop(address(fc), 300_000e6, 200_000e6);
+        uint256 i = _allocate(address(fc), 300_000e6, 100, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        fc.set(round, 300_000e6, 100, address(unwinder), 300_000e6, _proof(i));
+        fc.claimInsideFlashLoan(1_000_000e6);
+        assertEq(auction.claimedShares(_leaf(i)), 300_000e6);
+    }
+
+    /// @dev Two loop claims in one transaction each get their own flash loan.
+    function test_twoLoopClaimsInOneTransaction() public {
+        FlashClaimer fc = new FlashClaimer(auction, morpho, IERC20(address(underlyingAsset)));
+        _openLoop(address(fc), 300_000e6, 200_000e6);
+        uint256 i = _allocate(address(fc), 300_000e6, 100, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        fc.set(round, 300_000e6, 100, address(unwinder), 150_000e6, _proof(i));
+        fc.claimTwice();
+        assertEq(auction.claimedShares(_leaf(i)), 300_000e6);
+    }
+
+    function test_deadlineBoundary() public {
+        uint256 a = _allocate(alice, 300_000e6, 100, false);
+        _allocate(bob, 1e6, 100, false);
+        vm.prank(poster);
+        auction.openRound(round, _root(), uint64(block.timestamp));
+        _claimPart(a, address(0), 100_000e6);
+        vm.warp(block.timestamp + 1);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        _claimPart(a, address(0), 100_000e6);
+    }
+
+    /*//////////////////////////////////////////////////////////////
                                  ROLES
     //////////////////////////////////////////////////////////////*/
 
@@ -502,5 +717,20 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         vm.prank(admin);
         auction.withdraw(address(underlyingAsset), admin, 123e6);
         assertEq(underlyingAsset.balanceOf(admin), 123e6);
+    }
+
+    /// @dev Raises USD3's price per share by `bps` on the waUSDC rate, reports and waits out the profit unlock. Reopens
+    /// the same book under the next round number if the warp passed the deadline.
+    function _raisePps(uint256 bps) internal {
+        waUSDC.simulateYield(bps);
+        vm.prank(keeper);
+        strategy.report();
+        vm.warp(block.timestamp + 10 days + 1);
+        vm.roll(block.number + 1);
+        (bytes32 root, uint64 deadline,) = auction.rounds(round);
+        if (root != bytes32(0) && deadline < block.timestamp) {
+            ++round;
+            _open();
+        }
     }
 }
