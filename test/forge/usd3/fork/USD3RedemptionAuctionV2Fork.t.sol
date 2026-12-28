@@ -125,7 +125,7 @@ contract USD3RedemptionAuctionV2ForkTest is MainnetForkBase {
         for (uint256 k; k < n; ++k) {
             uint256 i = bigLoopFirst ? k : (k + 1) % n;
             vm.prank(holders[i]);
-            uint256 payout = auction.claim(ROUND, shares[i], discounts[i], sources[i], _proof(i));
+            uint256 payout = auction.claim(ROUND, shares[i], discounts[i], sources[i], shares[i], _proof(i));
             assertEq(payout, auction.quote(shares[i], discounts[i]));
             assertEq(usd3.balanceOf(address(auction)), 0, "auction never holds USD3");
             assertEq(vault.availableWithdrawLimit(address(1)), 0, "holders stay fenced out");
@@ -156,7 +156,7 @@ contract USD3RedemptionAuctionV2ForkTest is MainnetForkBase {
         shares.push(amount);
         discounts.push(discountBps);
         sources.push(source);
-        leaves.push(auction.leaf(ROUND, holder, amount, discountBps, source));
+        leaves.push(auction.leaf(ROUND, holder, amount, discountBps));
     }
 
     /// @dev A looper with `amount` USD3 posted on the live USD3/USDC market at 74% LTV, as the epoch-1 loop was, who

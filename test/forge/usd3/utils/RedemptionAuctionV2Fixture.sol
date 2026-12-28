@@ -137,20 +137,23 @@ abstract contract RedemptionAuctionV2Fixture is Setup {
         auction.openRound(round, _root(), uint64(block.timestamp + 1 days));
     }
 
+    /// @dev Claims allocation `i` in full from the source it was booked with.
     function _claim(uint256 i) internal returns (uint256) {
+        return _claimPart(i, book[i].source, book[i].shares);
+    }
+
+    function _claimPart(uint256 i, address source, uint256 shares) internal returns (uint256) {
         Alloc memory a = book[i];
         bytes32[] memory proof = _proof(i);
         vm.prank(a.holder);
-        return auction.claim(round, a.shares, a.discountBps, a.source, proof);
+        return auction.claim(round, a.shares, a.discountBps, source, shares, proof);
     }
 
     function _leaf(uint256 i) internal view returns (bytes32) {
         Alloc memory a = book[i];
         return keccak256(
             bytes.concat(
-                keccak256(
-                    abi.encode(block.chainid, address(auction), round, a.holder, a.shares, a.discountBps, a.source)
-                )
+                keccak256(abi.encode(block.chainid, address(auction), round, a.holder, a.shares, a.discountBps))
             )
         );
     }

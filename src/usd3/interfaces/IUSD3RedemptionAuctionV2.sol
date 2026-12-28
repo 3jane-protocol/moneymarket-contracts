@@ -7,10 +7,11 @@ import {IMorphoBlueFlashLoanCallback} from "./IMorphoBlueFlashLoan.sol";
 
 /// @title IUSD3RedemptionAuctionV2
 /// @notice Redeems USD3 below NAV out of USD3's own cash; the auction holds no funding. For each round the root poster
-/// posts a Merkle root of allocations `(round, owner, shares, discountBps, source)`; holders trust that root and there
-/// are no signed bids. An allocation's owner claims it once and in full before the round's deadline and is paid NAV
-/// less their discount. `source` is zero for USD3 in the owner's wallet, otherwise the allowlisted
-/// `IRedemptionSource` that frees it (for example `USD3MorphoUnwinder` for a Morpho Blue loop).
+/// posts a Merkle root of allocations `(round, owner, allocation, discountBps)`; holders trust that root and there are
+/// no signed bids. An allocation's owner claims it before the round's deadline, in one claim or several, and is paid
+/// NAV less their discount. Each claim names its source: zero for USD3 in the owner's wallet, otherwise the
+/// allowlisted `IRedemptionSource` that frees it (for example `USD3MorphoUnwinder` for a Morpho Blue loop), so a
+/// winner can sell from their wallet, their loop, or both.
 ///
 /// A claim redeems the claimer's shares from USD3 for their NAV and pays the claimer NAV less the discount. The spread
 /// (NAV less payout) stays here as USDC until anyone sweeps it to the owner-set spread recipient. A source claim
@@ -49,7 +50,8 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     error InvalidRound();
     error RoundAlreadyOpened();
     error ClaimPeriodOver();
-    error AlreadyClaimed();
+    error ExceedsAllocation();
+    error ClaimTooSmall();
     error InvalidProof();
     error InvalidDiscount();
     error PendingLoss();
@@ -65,18 +67,24 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     /// It can direct up to `roundCap` of USD3's cash to its allocations.
     function openRound(uint64 round, bytes32 root, uint64 deadline) external;
 
-    /// @notice Claims the caller's whole allocation in `round`. For a wallet allocation (`source == address(0)`) the
-    /// caller must have approved this contract for `shares` of USD3 and is paid here. For a source
-    /// allocation the source must be allowlisted and set up by the caller (a Morpho looper authorizes the unwinder on
-    /// Morpho Blue); the payout goes to the source, which frees the shares, delivers them here and pays the caller the
-    /// rest.
+    /// @notice Sells `shares` of the caller's `allocation` in `round`. Callable repeatedly until the allocation is used
+    /// up; each claim takes at least `MIN_CLAIM_SHARES` unless it takes the rest. From the wallet
+    /// (`source == address(0)`) the caller must have approved this contract for `shares` of USD3 and is paid here.
+    /// From a source, the source must be allowlisted and set up by the caller (a Morpho looper authorizes the unwinder
+    /// on Morpho Blue); the payout goes to the source, which frees the shares, delivers them here and pays the caller
+    /// the rest.
     /// @dev Reverts if the NAV the round has redeemed would exceed `roundCap`, while USD3 has a loss `report()` has not
     /// recognised (`nav() + 2 < totalAssets()`), and when USD3's withdraw limit for this contract is below the NAV of
     /// `shares` (drawable cash, less the ring fence unless this contract is bypassed, less the redemption floors).
     /// @return payout USDC paid for the shares: their NAV less `discountBps`.
-    function claim(uint64 round, uint256 shares, uint16 discountBps, address source, bytes32[] calldata proof)
-        external
-        returns (uint256 payout);
+    function claim(
+        uint64 round,
+        uint256 allocation,
+        uint16 discountBps,
+        address source,
+        uint256 shares,
+        bytes32[] calldata proof
+    ) external returns (uint256 payout);
 
     /// @notice Allows or disallows `source` as an exit. Owner only. A source can only act on holders who set it up
     /// themselves, but it receives their payout, so allowlist only reviewed, immutable sources.
@@ -105,12 +113,8 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     function quote(uint256 shares, uint16 discountBps) external view returns (uint256);
 
     /// @notice The OpenZeppelin StandardMerkleTree leaf for an allocation, bound to this chain and this auction, types
-    /// `(uint256,address,uint64,address,uint256,uint16,address)`: `(chainid, auction, round, holder, shares,
-    /// discountBps, source)`.
-    function leaf(uint64 round, address holder, uint256 shares, uint16 discountBps, address source)
-        external
-        view
-        returns (bytes32);
+    /// `(uint256,address,uint64,address,uint256,uint16)`: `(chainid, auction, round, holder, allocation, discountBps)`.
+    function leaf(uint64 round, address holder, uint256 allocation, uint16 discountBps) external view returns (bytes32);
 
     function owner() external view returns (address);
 
@@ -125,7 +129,10 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     /// @return drawn USDC the round's claims have redeemed from USD3 so far (payouts plus spread).
     function rounds(uint64 round) external view returns (bytes32 root, uint64 deadline, uint256 drawn);
 
-    function claimed(bytes32 leaf) external view returns (bool);
+    /// @notice Shares of the allocation behind `leaf` claimed so far.
+    function claimedShares(bytes32 leaf) external view returns (uint256);
+
+    function MIN_CLAIM_SHARES() external view returns (uint256);
 
     function isSource(address source) external view returns (bool);
 

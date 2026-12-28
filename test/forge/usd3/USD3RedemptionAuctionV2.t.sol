@@ -51,7 +51,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         assertEq(cashBefore - _drawableCash(), nav, "USD3 paid the NAV");
         assertEq(_auctionUsdc(), nav - payout, "spread stays as USDC");
         assertEq(usd3.balanceOf(address(auction)), 0, "auction holds no USD3");
-        assertTrue(auction.claimed(_leaf(a)));
+        assertEq(auction.claimedShares(_leaf(a)), 1_000_000e6);
         (,, uint256 drawn) = auction.rounds(round);
         assertEq(drawn, nav, "round counts the redeemed NAV");
         assertGe(strategy.convertToAssets(1e6), ppsBefore, "holders are not diluted");
@@ -129,6 +129,57 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _open();
         vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
         _claim(s);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                  SOURCE AT CLAIM TIME AND PARTIAL CLAIMS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev One allocation sized from wallet plus loop, sold from both: part from the wallet, the rest from the loop.
+    function test_splitClaimAcrossWalletAndLoop() public {
+        address mixed = makeAddr("v2-mixed");
+        _fundHolder(mixed, 600_000e6);
+        _openLoop(mixed, 400_000e6, 300_000e6);
+        uint256 m = _allocate(mixed, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+
+        uint256 walletPayout = _claimPart(m, address(0), 600_000e6);
+        assertEq(auction.claimedShares(_leaf(m)), 600_000e6);
+        uint256 loopPayout = _claimPart(m, address(unwinder), 400_000e6);
+
+        assertEq(walletPayout, auction.quote(600_000e6, 200));
+        assertEq(loopPayout, auction.quote(400_000e6, 200));
+        assertEq(auction.claimedShares(_leaf(m)), 1_000_000e6, "allocation used up");
+        assertEq(usd3.balanceOf(mixed), 0, "wallet sold");
+        (,, uint128 collateral) = morpho.position(unwinder.marketId(), mixed);
+        assertEq(collateral, 0, "loop unwound");
+        assertEq(morpho.borrowAssets(params, mixed), 0, "loop debt repaid");
+        // Holds the 300k borrowed earlier plus the wallet payout plus what the loop payout left after the debt.
+        assertEq(underlyingAsset.balanceOf(mixed), 300_000e6 + walletPayout + loopPayout - 300_000e6);
+
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ExceedsAllocation.selector);
+        _claimPart(m, address(0), 1e6);
+    }
+
+    /// @dev A looper who closed their loop after the round was posted still claims, from the wallet.
+    function test_loopAllocationClaimsFromTheWalletAfterTheLoopCloses() public {
+        uint256 l = _allocate(looper, COLLATERAL / 2, 200, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+
+        // The looper repays and withdraws their collateral themselves.
+        deal(address(underlyingAsset), looper, DEBT);
+        vm.startPrank(looper);
+        underlyingAsset.approve(address(morpho), DEBT);
+        (, uint128 borrowShares,) = morpho.position(unwinder.marketId(), looper);
+        morpho.repay(params, 0, borrowShares, looper, "");
+        morpho.withdrawCollateral(params, COLLATERAL, looper, looper);
+        usd3.approve(address(auction), type(uint256).max);
+        vm.stopPrank();
+
+        assertEq(_claimPart(l, address(0), COLLATERAL / 2), auction.quote(COLLATERAL / 2, 200));
+        assertEq(usd3.balanceOf(looper), COLLATERAL / 2);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -233,7 +284,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         assertGt(auction.quote(3 * HOLDING, 0), _drawableCash(), "allocation is above USD3's cash");
         vm.expectRevert("ERC4626: redeem more than max");
         _claim(a);
-        assertFalse(auction.claimed(_leaf(a)), "the claim stays open");
+        assertEq(auction.claimedShares(_leaf(a)), 0, "the allocation stays open");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -292,24 +343,43 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         bytes32[] memory proof = _proof(a);
         vm.startPrank(alice);
         vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
-        auction.claim(round, 1_000_001e6, 200, address(0), proof);
+        auction.claim(round, 1_000_001e6, 200, address(0), 1e6, proof);
         vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
-        auction.claim(round, 1_000_000e6, 100, address(0), proof);
-        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
-        auction.claim(round, 1_000_000e6, 200, address(unwinder), proof);
+        auction.claim(round, 1_000_000e6, 100, address(0), 1e6, proof);
         vm.stopPrank();
         vm.prank(bob);
         vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
-        auction.claim(round, 1_000_000e6, 200, address(0), proof);
+        auction.claim(round, 1_000_000e6, 200, address(0), 1e6, proof);
     }
 
-    function test_claimsOnce() public {
+    function test_cannotClaimBeyondTheAllocation() public {
         uint256 a = _allocate(alice, 1_000_000e6, 200, false);
         _allocate(bob, 1e6, 100, false);
         _open();
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ExceedsAllocation.selector);
+        _claimPart(a, address(0), 1_000_000e6 + 1);
         _claim(a);
-        vm.expectRevert(IUSD3RedemptionAuctionV2.AlreadyClaimed.selector);
-        _claim(a);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ExceedsAllocation.selector);
+        _claimPart(a, address(0), 1e6);
+    }
+
+    function test_minimumClaimUnlessItTakesTheRest() public {
+        uint256 a = _allocate(alice, 10e6 + 500_000, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimTooSmall.selector);
+        _claimPart(a, address(0), 1e6 - 1);
+        _claimPart(a, address(0), 10e6);
+        // The last 0.5 USD3 is below the minimum but is the rest of the allocation.
+        _claimPart(a, address(0), 500_000);
+        assertEq(auction.claimedShares(_leaf(a)), 10e6 + 500_000);
+    }
+
+    function test_smallAllocationClaimsInFull() public {
+        uint256 a = _allocate(alice, 500_000, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        assertEq(_claim(a), auction.quote(500_000, 200));
     }
 
     function test_rejectsAfterDeadlineAndUnopenedRounds() public {
@@ -318,7 +388,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         bytes32[] memory proof = _proof(a);
         vm.prank(alice);
         vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
-        auction.claim(round, 1_000_000e6, 200, address(0), proof);
+        auction.claim(round, 1_000_000e6, 200, address(0), 1_000_000e6, proof);
 
         _open();
         vm.warp(block.timestamp + 1 days + 1);

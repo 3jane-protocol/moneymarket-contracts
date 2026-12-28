@@ -27,6 +27,10 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
 
     uint256 internal constant BPS = 10_000;
 
+    /// @notice Fewest shares a claim may take (1 USD3), unless it takes the rest of the allocation. The unwinder's
+    /// price floor rounds down, so a looper selling a share or two could be paid nothing.
+    uint256 public constant MIN_CLAIM_SHARES = 1e6;
+
     struct Round {
         bytes32 root;
         uint64 deadline;
@@ -41,7 +45,7 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
         uint256 roundCap;
         mapping(address source => bool) isSource;
         mapping(uint64 round => Round) rounds;
-        mapping(bytes32 leaf => bool) claimed;
+        mapping(bytes32 leaf => uint256) claimedShares;
         // Hash of the flash loan in flight, so `onMorphoFlashLoan` acts only on the loan `claim` just requested.
         bytes32 pendingFlashLoan;
     }
@@ -99,17 +103,15 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function claim(uint64 round, uint256 shares, uint16 discountBps, address source, bytes32[] calldata proof)
-        external
-        returns (uint256 payout)
-    {
-        AuctionStorage storage $ = _storage();
-        Round storage r = $.rounds[round];
-        if (block.timestamp > r.deadline) revert ClaimPeriodOver();
-        bytes32 node = leaf(round, msg.sender, shares, discountBps, source);
-        if (!MerkleProof.verifyCalldata(proof, r.root, node)) revert InvalidProof();
-        if ($.claimed[node]) revert AlreadyClaimed();
-        $.claimed[node] = true;
+    function claim(
+        uint64 round,
+        uint256 allocation,
+        uint16 discountBps,
+        address source,
+        uint256 shares,
+        bytes32[] calldata proof
+    ) external returns (uint256 payout) {
+        Round storage r = _consume(round, allocation, discountBps, shares, proof);
         // A full discount pays nothing, which Morpho Blue's flash loan does not accept.
         if (discountBps >= BPS) revert InvalidDiscount();
         // Same predicate as USD3's: live NAV below recorded totalAssets is a loss `report()` has not recognised, and
@@ -117,22 +119,10 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
         if (usd3.nav() + 2 < usd3.totalAssets()) revert PendingLoss();
 
         payout = quote(shares, discountBps);
-        uint256 usdcBefore = usdc.balanceOf(address(this));
-        if (source == address(0)) {
-            IERC20(address(usd3)).safeTransferFrom(msg.sender, address(this), shares);
-            usd3.redeem(shares, address(this), address(this), 0);
-            usdc.safeTransfer(msg.sender, payout);
-        } else {
-            if (!$.isSource[source]) revert UnknownSource();
-            bytes memory data = abi.encode(source, msg.sender, shares);
-            $.pendingFlashLoan = keccak256(data);
-            IMorphoBlueFlashLoan(morpho).flashLoan(address(usdc), payout, data);
-        }
-        // What the redemption returned beyond the payout: the spread. The round's draw on USD3 is the whole
-        // redemption, payout plus spread.
-        uint256 spread = usdc.balanceOf(address(this)) - usdcBefore;
+        uint256 spread = _sell(source, shares, payout);
+        // The round's draw on USD3 is the whole redemption, payout plus spread.
         uint256 drawn = r.drawn + payout + spread;
-        if (drawn > $.roundCap) revert RoundCapExceeded();
+        if (drawn > _storage().roundCap) revert RoundCapExceeded();
         r.drawn = uint192(drawn);
         emit Claimed(round, msg.sender, shares, discountBps, source, payout, spread);
     }
@@ -205,15 +195,9 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function leaf(uint64 round, address holder, uint256 shares, uint16 discountBps, address source)
-        public
-        view
-        returns (bytes32)
-    {
+    function leaf(uint64 round, address holder, uint256 allocation, uint16 discountBps) public view returns (bytes32) {
         return keccak256(
-            bytes.concat(
-                keccak256(abi.encode(block.chainid, address(this), round, holder, shares, discountBps, source))
-            )
+            bytes.concat(keccak256(abi.encode(block.chainid, address(this), round, holder, allocation, discountBps)))
         );
     }
 
@@ -244,13 +228,47 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function claimed(bytes32 leaf_) external view returns (bool) {
-        return _storage().claimed[leaf_];
+    function claimedShares(bytes32 leaf_) external view returns (uint256) {
+        return _storage().claimedShares[leaf_];
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
     function isSource(address source) external view returns (bool) {
         return _storage().isSource[source];
+    }
+
+    /// @dev Checks the caller's allocation against the round's root and records `shares` more of it as claimed.
+    function _consume(uint64 round, uint256 allocation, uint16 discountBps, uint256 shares, bytes32[] calldata proof)
+        internal
+        returns (Round storage r)
+    {
+        AuctionStorage storage $ = _storage();
+        r = $.rounds[round];
+        if (block.timestamp > r.deadline) revert ClaimPeriodOver();
+        bytes32 node = leaf(round, msg.sender, allocation, discountBps);
+        if (!MerkleProof.verifyCalldata(proof, r.root, node)) revert InvalidProof();
+        uint256 claimed_ = $.claimedShares[node] + shares;
+        if (claimed_ > allocation) revert ExceedsAllocation();
+        if (shares < MIN_CLAIM_SHARES && claimed_ != allocation) revert ClaimTooSmall();
+        $.claimedShares[node] = claimed_;
+    }
+
+    /// @dev Redeems the caller's `shares` from `source` (zero for the wallet), pays `payout` and returns the spread:
+    /// what the redemption returned beyond the payout, left here as USDC.
+    function _sell(address source, uint256 shares, uint256 payout) internal returns (uint256 spread) {
+        uint256 usdcBefore = usdc.balanceOf(address(this));
+        if (source == address(0)) {
+            IERC20(address(usd3)).safeTransferFrom(msg.sender, address(this), shares);
+            usd3.redeem(shares, address(this), address(this), 0);
+            usdc.safeTransfer(msg.sender, payout);
+        } else {
+            AuctionStorage storage $ = _storage();
+            if (!$.isSource[source]) revert UnknownSource();
+            bytes memory data = abi.encode(source, msg.sender, shares);
+            $.pendingFlashLoan = keccak256(data);
+            IMorphoBlueFlashLoan(morpho).flashLoan(address(usdc), payout, data);
+        }
+        spread = usdc.balanceOf(address(this)) - usdcBefore;
     }
 
     /// @dev Hands the payout to `source`, which frees `holder`'s shares and delivers them here.
