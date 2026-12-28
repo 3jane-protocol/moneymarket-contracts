@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.18;
+
+import {RedemptionAuctionV2Fixture} from "./utils/RedemptionAuctionV2Fixture.sol";
+import {MockMorphoBlue} from "./mocks/MockMorphoBlue.sol";
+import {USD3} from "../../../src/usd3/USD3.sol";
+import {USD3RedemptionAuctionV2} from "../../../src/usd3/USD3RedemptionAuctionV2.sol";
+import {IUSD3RedemptionAuctionV2} from "../../../src/usd3/interfaces/IUSD3RedemptionAuctionV2.sol";
+import {Initializable} from "../../../lib/openzeppelin/contracts/proxy/utils/Initializable.sol";
+
+contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
+    address internal alice = makeAddr("v2-alice");
+    address internal bob = makeAddr("v2-bob");
+    address internal looper = makeAddr("v2-looper");
+
+    uint256 internal constant HOLDING = 4_000_000e6;
+    uint256 internal constant COLLATERAL = 1_000_000e6;
+    uint256 internal constant DEBT = 900_000e6; // 90% LTV at NAV 1, under the 91.5% LLTV
+    uint256 internal constant CASH = 5_000_000e6;
+
+    function setUp() public override {
+        super.setUp();
+        _fundHolder(alice, HOLDING);
+        _fundHolder(bob, HOLDING);
+        _fundHolder(makeAddr("v2-vaultHolder"), 3 * HOLDING);
+        _openLoop(looper, COLLATERAL, DEBT);
+        _leaveDrawableCash(CASH);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               WALLET CLAIM
+    //////////////////////////////////////////////////////////////*/
+
+    function test_walletClaimIsPaidFromUsd3Cash() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 500_000e6, 100, false);
+        _open();
+
+        uint256 payout = auction.quote(1_000_000e6, 200);
+        uint256 burned = strategy.previewWithdraw(payout);
+        uint256 supplyBefore = usd3.totalSupply();
+        uint256 cashBefore = _drawableCash();
+        uint256 ppsBefore = strategy.convertToAssets(1e6);
+
+        assertEq(_auctionUsdc(), 0, "auction is never funded");
+        assertEq(_claim(a), payout);
+
+        assertEq(underlyingAsset.balanceOf(alice), payout, "paid NAV less discount");
+        assertEq(usd3.balanceOf(alice), HOLDING - 1_000_000e6, "shares taken");
+        assertEq(usd3.totalSupply(), supplyBefore - burned, "only the payout's worth burned");
+        assertEq(cashBefore - _drawableCash(), payout, "USD3 paid exactly the payout");
+        assertEq(_auctionUsdc(), 0, "auction still holds no USDC");
+        assertEq(usd3.balanceOf(address(auction)), 1_000_000e6 - burned, "spread stays as USD3");
+        assertTrue(auction.claimed(_leaf(a)));
+        (,, uint256 paid) = auction.rounds(round);
+        assertEq(paid, payout, "round tracks payouts");
+        assertGe(strategy.convertToAssets(1e6), ppsBefore, "holders are not diluted");
+
+        assertEq(auction.sweepSpread(), 1_000_000e6 - burned);
+        assertEq(usd3.balanceOf(sealSafe), 1_000_000e6 - burned, "spread swept to the recipient");
+        assertEq(usd3.balanceOf(address(auction)), 0);
+    }
+
+    function test_zeroDiscountWalletClaimPaysTheFullNav() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 0, false);
+        _allocate(bob, 1e6, 0, false);
+        _open();
+        uint256 nav = strategy.convertToAssets(1_000_000e6);
+        assertEq(_claim(a), nav);
+        assertEq(underlyingAsset.balanceOf(alice), nav);
+        assertLe(usd3.balanceOf(address(auction)), 1, "no spread beyond rounding");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               LOOPER CLAIM
+    //////////////////////////////////////////////////////////////*/
+
+    function test_looperClaimIsFlashFunded() public {
+        uint256 l = _allocate(looper, COLLATERAL, 200, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+
+        uint256 payout = auction.quote(COLLATERAL, 200);
+        uint256 burned = strategy.previewWithdraw(payout);
+        uint256 cashBefore = _drawableCash();
+        uint256 lenderBefore = underlyingAsset.balanceOf(address(morpho));
+
+        assertEq(_claim(l), payout);
+
+        assertEq(morpho.borrowAssets(params, looper), 0, "debt fully repaid");
+        (,, uint128 collateral) = morpho.position(unwinder.marketId(), looper);
+        assertEq(collateral, 0, "collateral withdrawn");
+        assertEq(underlyingAsset.balanceOf(looper), payout, "looper ends with the full sale value");
+        assertEq(cashBefore - _drawableCash(), payout, "USD3 paid exactly the payout");
+        // Morpho holds the repaid debt and the flash loan came back in full.
+        assertEq(underlyingAsset.balanceOf(address(morpho)), lenderBefore + DEBT, "flash loan repaid");
+        assertEq(_auctionUsdc(), 0, "auction holds no USDC");
+        assertEq(underlyingAsset.allowance(address(auction), address(morpho)), 0, "approval spent");
+        assertEq(usd3.balanceOf(address(auction)), COLLATERAL - burned, "spread stays as USD3");
+    }
+
+    function test_looperPartialClaimStaysHealthy() public {
+        uint256 l = _allocate(looper, COLLATERAL / 2, 200, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        uint256 payout = auction.quote(COLLATERAL / 2, 200);
+
+        _claim(l);
+
+        assertApproxEqAbs(morpho.borrowAssets(params, looper), DEBT - payout, 2, "payout went to the debt");
+        (,, uint128 collateral) = morpho.position(unwinder.marketId(), looper);
+        assertEq(collateral, COLLATERAL / 2);
+        assertGe(uint256(collateral) * 0.915e18 / 1e18, morpho.borrowAssets(params, looper), "still healthy");
+        assertEq(_auctionUsdc(), 0);
+    }
+
+    function test_unauthorizedLooperReverts() public {
+        address stranger = makeAddr("v2-stranger");
+        _fundHolder(stranger, COLLATERAL);
+        vm.startPrank(stranger);
+        usd3.approve(address(morpho), COLLATERAL);
+        morpho.supplyCollateral(params, COLLATERAL, stranger);
+        vm.stopPrank();
+        uint256 s = _allocate(stranger, COLLATERAL, 200, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        vm.expectRevert(MockMorphoBlue.Unauthorized.selector);
+        _claim(s);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                      EPOCH 1: A BIG LOOP CLAIM, NO FUNDING
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Epoch 1 on V1: the round was funded with its budget (the NAV of every allocation), but a V1 loop claim had
+    /// to hand the looper's payout to the unwinder before redeeming, so the auction needed NAV + payout at once. The
+    /// 1,879,970 USD3 loop allocation needed ~$4.49M while ~$2.41M was left, and failed unless it claimed first. In V2
+    /// the auction holds nothing: the payout is flash-borrowed and repaid from USD3's cash. This book has the same
+    /// shape (one big loop plus wallets), the fence sits above USD3's cash as it did then, and every claim order clears
+    /// as long as the round's payouts fit USD3's drawable cash.
+    function _epoch1Book() internal returns (address bigLooper, uint256 total) {
+        bigLooper = makeAddr("v2-big-looper");
+        uint256 bigLoop = 1_879_970e6;
+        // ~74% LTV, as 0xf76b's position was.
+        _openLoop(bigLooper, bigLoop, bigLoop * 74 / 100);
+
+        _allocate(bigLooper, bigLoop, 50, true);
+        _allocate(alice, 1_200_000e6, 300, false);
+        _allocate(bob, 900_000e6, 150, false);
+        _allocate(looper, COLLATERAL / 2, 100, true);
+        _allocate(makeAddr("v2-vaultHolder"), 400_000e6, 50, false);
+        for (uint256 i; i < book.length; ++i) {
+            total += auction.quote(book[i].shares, book[i].discountBps);
+        }
+        _fenceAboveCash(2_450_000e6);
+        _open();
+    }
+
+    function test_epoch1_bigLoopFirst() public {
+        _runEpoch1(_order(0, 1, 2, 3, 4));
+    }
+
+    function test_epoch1_bigLoopLast() public {
+        _runEpoch1(_order(1, 2, 3, 4, 0));
+    }
+
+    function test_epoch1_bigLoopInTheMiddle() public {
+        _runEpoch1(_order(2, 1, 0, 4, 3));
+    }
+
+    function testFuzz_epoch1_anyOrder(uint256 seed) public {
+        uint256[] memory order = _order(0, 1, 2, 3, 4);
+        for (uint256 i = order.length - 1; i > 0; --i) {
+            uint256 j = uint256(keccak256(abi.encode(seed, i))) % (i + 1);
+            (order[i], order[j]) = (order[j], order[i]);
+        }
+        _runEpoch1(order);
+    }
+
+    function _runEpoch1(uint256[] memory order) internal {
+        (address bigLooper, uint256 total) = _epoch1Book();
+        uint256 cashBefore = _drawableCash();
+        assertLe(total, cashBefore, "the round fits USD3's cash");
+
+        for (uint256 i; i < order.length; ++i) {
+            _claim(order[i]);
+            assertEq(_auctionUsdc(), 0, "auction never holds USDC");
+            assertEq(strategy.availableWithdrawLimit(makeAddr("holder")), 0, "holders stay fenced out");
+        }
+
+        (,, uint128 collateral) = morpho.position(unwinder.marketId(), bigLooper);
+        assertEq(collateral, 0, "big loop unwound");
+        assertEq(morpho.borrowAssets(params, bigLooper), 0, "big loop's debt repaid");
+        (,, uint256 paid) = auction.rounds(round);
+        assertEq(paid, total, "round paid every allocation");
+        assertEq(cashBefore - _drawableCash(), total, "USD3 cash paid exactly the payouts");
+    }
+
+    function _order(uint256 a, uint256 b, uint256 c, uint256 d, uint256 e) internal pure returns (uint256[] memory o) {
+        o = new uint256[](5);
+        (o[0], o[1], o[2], o[3], o[4]) = (a, b, c, d, e);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          USD3 CASH AND THE FENCE
+    //////////////////////////////////////////////////////////////*/
+
+    function test_claimDrawsFencedCashOnlyWhenBypassed() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _fenceAboveCash(1);
+        _open();
+
+        vm.prank(management);
+        USD3(address(strategy)).setRingFenceBypass(address(auction), false);
+        vm.expectRevert("ERC4626: withdraw more than max");
+        _claim(a);
+
+        vm.prank(management);
+        USD3(address(strategy)).setRingFenceBypass(address(auction), true);
+        assertEq(_claim(a), auction.quote(1_000_000e6, 200));
+    }
+
+    function test_claimRevertsWhenUsd3CashIsShort() public {
+        uint256 a = _allocate(makeAddr("v2-vaultHolder"), 3 * HOLDING, 0, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        assertGt(auction.quote(3 * HOLDING, 0), _drawableCash(), "allocation is above USD3's cash");
+        vm.expectRevert("ERC4626: withdraw more than max");
+        _claim(a);
+        assertFalse(auction.claimed(_leaf(a)), "the claim stays open");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               ROUND CAP
+    //////////////////////////////////////////////////////////////*/
+
+    function test_roundCapBoundsPayouts() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        uint256 b = _allocate(bob, 1_000_000e6, 200, false);
+        _open();
+        uint256 payout = auction.quote(1_000_000e6, 200);
+        vm.prank(admin);
+        auction.setRoundPayoutCap(payout + payout / 2);
+
+        _claim(a);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.RoundCapExceeded.selector);
+        _claim(b);
+
+        vm.prank(admin);
+        auction.setRoundPayoutCap(2 * payout);
+        _claim(b);
+        (,, uint256 paid) = auction.rounds(round);
+        assertEq(paid, 2 * payout);
+    }
+
+    function test_zeroCapStopsClaims() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        vm.prank(admin);
+        auction.setRoundPayoutCap(0);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.RoundCapExceeded.selector);
+        _claim(a);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 GUARDS
+    //////////////////////////////////////////////////////////////*/
+
+    function test_rejectsClaimsOutsideTheRoot() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        bytes32[] memory proof = _proof(a);
+        vm.startPrank(alice);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
+        auction.claim(round, 1_000_001e6, 200, address(0), proof);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
+        auction.claim(round, 1_000_000e6, 100, address(0), proof);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
+        auction.claim(round, 1_000_000e6, 200, address(unwinder), proof);
+        vm.stopPrank();
+        vm.prank(bob);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidProof.selector);
+        auction.claim(round, 1_000_000e6, 200, address(0), proof);
+    }
+
+    function test_claimsOnce() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        _claim(a);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.AlreadyClaimed.selector);
+        _claim(a);
+    }
+
+    function test_rejectsAfterDeadlineAndUnopenedRounds() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        bytes32[] memory proof = _proof(a);
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        auction.claim(round, 1_000_000e6, 200, address(0), proof);
+
+        _open();
+        vm.warp(block.timestamp + 1 days + 1);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        _claim(a);
+    }
+
+    function test_rejectsFullDiscount() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 10_000, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidDiscount.selector);
+        _claim(a);
+    }
+
+    function test_rejectsUnknownSource() public {
+        uint256 l = _allocate(looper, COLLATERAL, 200, true);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        vm.prank(admin);
+        auction.setSource(address(unwinder), false);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.UnknownSource.selector);
+        _claim(l);
+    }
+
+    function test_rejectsWhileLossIsPending() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        vm.mockCall(address(strategy), abi.encodeWithSignature("nav()"), abi.encode(strategy.totalAssets() - 3));
+        vm.expectRevert(IUSD3RedemptionAuctionV2.PendingLoss.selector);
+        _claim(a);
+    }
+
+    function test_flashCallbackOnlyFromMorphoForTheLoanInFlight() public {
+        bytes memory data = abi.encode(address(unwinder), looper, COLLATERAL);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.UnexpectedCallback.selector);
+        auction.onMorphoFlashLoan(1e6, data);
+        vm.prank(address(morpho));
+        vm.expectRevert(IUSD3RedemptionAuctionV2.UnexpectedCallback.selector);
+        auction.onMorphoFlashLoan(1e6, data);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 ROLES
+    //////////////////////////////////////////////////////////////*/
+
+    function test_initializeOnceAndNotOnTheImplementation() public {
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        auction.initialize(admin, poster, sealSafe, ROUND_CAP);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        auctionImpl.initialize(admin, poster, sealSafe, ROUND_CAP);
+        assertEq(auction.owner(), admin);
+        assertEq(auction.rootPoster(), poster);
+        assertEq(auction.spreadRecipient(), sealSafe);
+        assertEq(auction.roundPayoutCap(), ROUND_CAP);
+        assertEq(auction.morpho(), address(morpho));
+    }
+
+    function test_openRoundIsRootPosterOnlyAndOnce() public {
+        _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        bytes32 root = _root();
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotRootPoster.selector);
+        auction.openRound(round, root, uint64(block.timestamp + 1 days));
+        vm.startPrank(poster);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidRound.selector);
+        auction.openRound(round, bytes32(0), uint64(block.timestamp + 1 days));
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidRound.selector);
+        auction.openRound(round, root, uint64(block.timestamp - 1));
+        auction.openRound(round, root, uint64(block.timestamp + 1 days));
+        vm.expectRevert(IUSD3RedemptionAuctionV2.RoundAlreadyOpened.selector);
+        auction.openRound(round, root, uint64(block.timestamp + 2 days));
+        vm.stopPrank();
+    }
+
+    function test_ownerOnlySetters() public {
+        address stranger = makeAddr("v2-stranger");
+        vm.startPrank(stranger);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
+        auction.setSource(stranger, true);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
+        auction.setRootPoster(stranger);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
+        auction.setSpreadRecipient(stranger);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
+        auction.setRoundPayoutCap(type(uint256).max);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
+        auction.transferOwnership(stranger);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
+        auction.withdraw(address(usd3), stranger, 1);
+        vm.stopPrank();
+
+        vm.startPrank(admin);
+        auction.setSpreadRecipient(stranger);
+        assertEq(auction.spreadRecipient(), stranger);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ZeroAddress.selector);
+        auction.setSpreadRecipient(address(0));
+        auction.transferOwnership(stranger);
+        vm.stopPrank();
+        assertEq(auction.owner(), stranger);
+    }
+
+    function test_ownerWithdrawsStrayTokens() public {
+        deal(address(underlyingAsset), address(auction), 123e6);
+        vm.prank(admin);
+        auction.withdraw(address(underlyingAsset), admin, 123e6);
+        assertEq(underlyingAsset.balanceOf(admin), 123e6);
+    }
+}

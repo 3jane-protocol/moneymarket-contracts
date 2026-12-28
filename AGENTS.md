@@ -178,6 +178,17 @@ Targeted local command for LCC changes:
 - `deliver` repays and then calls `withdrawCollateral`, and Morpho Blue checks health after the withdrawal. A looper already above the borrow limit, or on a market whose oracle prices USD3 above NAV, cannot sell part of a position even though the sale lowers the shortfall. A looper at the exact limit can also revert on a very small sale, because Morpho's rounding exceeds the health margin the discount adds.
 - Do not keep a round open across a `CreditLine.settle`; claims price at the last reported NAV. A round has no close: its root and deadline are fixed once opened, so the only way to stop claims early is to withdraw the funding, and any USDC that reaches the proxy afterwards makes the round's unclaimed leaves claimable again.
 
+## USD3 Redemption Auction V2 (`src/usd3/USD3RedemptionAuctionV2.sol`)
+
+- Design and flow: `docs/architecture.md` (USD3 Redemption Auction). Rounds, leaves, sources, the root poster and `quote` match V1; leaves bind `address(this)`, so V1 roots do not carry over.
+- Unfunded by design: a claim draws its payout from USD3 (`withdraw(payout, …, maxLoss 0)`) and never repays debt, so USD3 cash falls by the payout and the borrower's debt is unchanged. A source claim's payout is a Morpho Blue flash loan repaid from that withdrawal in the same call. Between transactions the contract holds no USDC; any USD3 it holds is spread.
+- On the ring-fence bypass list, claims spend cash the fence reserves for origination. That breaks the repay-first property the "Ring-fence bypass" commitment below requires of listed contracts, so listing V2 requires revising that commitment first. `roundPayoutCap` (owner) is the only on-chain bound on what one round's root can draw; set it to the approved budget plus NAV headroom, since payouts track NAV at claim time.
+- Total claims are also bounded by USD3's withdraw limit for the auction (drawable cash, less the fence unless bypassed, less the redemption floors), and every claim reverts `PendingLoss` or on USD3's own pending-loss zero limit. Several withdrawals in one block can trip that predicate through rounding until interest accrues.
+- `onMorphoFlashLoan` acts only for `morpho` and only on the loan hash `claim` stored for the call in flight. Each claim funds itself, so a source reentering `claim` during `deliver` cannot spend another claim's money; sources must still be protocol-owned and reviewed, since they receive the payout.
+- `withdraw(payout, receiver, owner)` rounds the burned shares up from `convertToAssets`, the same price `quote` uses, so a claim never burns more than `shares`. The spread is shares, not USDC: `sweepSpread` sends the whole USD3 balance to `spreadRecipient`, and `setSpreadRecipient` applies to spread already accrued.
+- Each unwinder's `maxDiscountBps` must be at least the deepest discount the auction fills for that source, and posted leaves must carry `discountBps < 10000` (`claim` reverts `InvalidDiscount` otherwise).
+- The auction never approves its USD3 to anyone, which the bypass requires; an upgrade must keep that.
+
 ## Operational Preconditions Committed to Auditors
 
 These include commitments made on the record in the Guardian Audits review and owner-approved residual-risk
