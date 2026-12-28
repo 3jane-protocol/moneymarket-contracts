@@ -396,12 +396,17 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _claim(a);
     }
 
-    function test_rejectsFullDiscount() public {
-        uint256 a = _allocate(alice, 1_000_000e6, 10_000, false);
-        _allocate(bob, 1e6, 100, false);
+    function test_rejectsDiscountAboveTheMax() public {
+        uint256 deep = _allocate(alice, 1_000_000e6, 801, false);
+        uint256 atMax = _allocate(bob, 1_000_000e6, 800, false);
+        uint256 loop = _allocate(looper, COLLATERAL / 2, 801, true);
         _open();
+        assertEq(auction.MAX_DISCOUNT_BPS(), unwinder.maxDiscountBps(), "same floor as the unwinder");
         vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidDiscount.selector);
-        _claim(a);
+        _claim(deep);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidDiscount.selector);
+        _claim(loop);
+        assertEq(_claim(atMax), auction.quote(1_000_000e6, 800), "8% is allowed");
     }
 
     function test_rejectsUnknownSource() public {

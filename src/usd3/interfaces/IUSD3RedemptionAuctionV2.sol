@@ -72,7 +72,7 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     /// (`source == address(0)`) the caller must have approved this contract for `shares` of USD3 and is paid here.
     /// From a source, the source must be allowlisted and set up by the caller (a Morpho looper authorizes the unwinder
     /// on Morpho Blue); the payout goes to the source, which frees the shares, delivers them here and pays the caller
-    /// the rest.
+    /// the rest. Reverts `InvalidDiscount` above `MAX_DISCOUNT_BPS`.
     /// @dev Reverts if the NAV the round has redeemed would exceed `roundCap`, while USD3 has a loss `report()` has not
     /// recognised (`nav() + 2 < totalAssets()`), and when USD3's withdraw limit for this contract is below the NAV of
     /// `shares` (drawable cash, less the ring fence unless this contract is bypassed, less the redemption floors).
@@ -133,6 +133,9 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     function claimedShares(bytes32 leaf) external view returns (uint256);
 
     function MIN_CLAIM_SHARES() external view returns (uint256);
+
+    /// @notice Deepest discount to NAV, in basis points, at which any claim is paid; `claim` reverts above it.
+    function MAX_DISCOUNT_BPS() external view returns (uint16);
 
     function isSource(address source) external view returns (bool);
 

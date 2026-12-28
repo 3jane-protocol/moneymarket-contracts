@@ -187,7 +187,7 @@ Targeted local command for LCC changes:
 - Total claims are also bounded by USD3's withdraw limit for the auction (drawable cash, less the fence unless bypassed, less the redemption floors), and every claim reverts `PendingLoss` or on USD3's own pending-loss zero limit. Several withdrawals in one block can trip that predicate through rounding until interest accrues.
 - `onMorphoFlashLoan` acts only for `morpho` and only on the loan hash `claim` stored for the call in flight. Each claim funds itself, so a source reentering `claim` during `deliver` cannot spend another claim's money; sources must still be protocol-owned and reviewed, since they receive the payout.
 - `quote` and `redeem` price at the same `convertToAssets`, so the redemption always covers the payout and the spread is never negative. `sweepSpread` sends the whole USDC balance to `spreadRecipient`, and `setSpreadRecipient` applies to spread already accrued.
-- Each unwinder's `maxDiscountBps` must be at least the deepest discount the auction fills for that source, and posted leaves must carry `discountBps < 10000` (`claim` reverts `InvalidDiscount` otherwise).
+- `claim` reverts `InvalidDiscount` above `MAX_DISCOUNT_BPS` (800, 8%) for every source, so a root cannot sell a wallet holder below NAV less 8% either. Each unwinder's `maxDiscountBps` must be at least `MAX_DISCOUNT_BPS`; the deployed unwinders use 800.
 - The auction never approves its USD3 to anyone, which the bypass requires; an upgrade must keep that.
 
 ## Operational Preconditions Committed to Auditors

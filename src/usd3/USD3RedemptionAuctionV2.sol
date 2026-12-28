@@ -31,6 +31,10 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     /// price floor rounds down, so a looper selling a share or two could be paid nothing.
     uint256 public constant MIN_CLAIM_SHARES = 1e6;
 
+    /// @notice Deepest discount to NAV any claim is paid at (8%), wallet or source. Matches the deployed unwinder's
+    /// `maxDiscountBps`, which enforces the same floor for loopers on its own.
+    uint16 public constant MAX_DISCOUNT_BPS = 800;
+
     struct Round {
         bytes32 root;
         uint64 deadline;
@@ -112,8 +116,8 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
         bytes32[] calldata proof
     ) external returns (uint256 payout) {
         Round storage r = _consume(round, allocation, discountBps, shares, proof);
-        // A full discount pays nothing, which Morpho Blue's flash loan does not accept.
-        if (discountBps >= BPS) revert InvalidDiscount();
+        // A root cannot sell anyone's shares below NAV less 8%, whatever the source.
+        if (discountBps > MAX_DISCOUNT_BPS) revert InvalidDiscount();
         // Same predicate as USD3's: live NAV below recorded totalAssets is a loss `report()` has not recognised, and
         // pricing against the higher totalAssets would overpay.
         if (usd3.nav() + 2 < usd3.totalAssets()) revert PendingLoss();
