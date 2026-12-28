@@ -37,7 +37,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _open();
 
         uint256 payout = auction.quote(1_000_000e6, 200);
-        uint256 burned = strategy.previewWithdraw(payout);
+        uint256 nav = strategy.previewRedeem(1_000_000e6);
         uint256 supplyBefore = usd3.totalSupply();
         uint256 cashBefore = _drawableCash();
         uint256 ppsBefore = strategy.convertToAssets(1e6);
@@ -47,18 +47,18 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
 
         assertEq(underlyingAsset.balanceOf(alice), payout, "paid NAV less discount");
         assertEq(usd3.balanceOf(alice), HOLDING - 1_000_000e6, "shares taken");
-        assertEq(usd3.totalSupply(), supplyBefore - burned, "only the payout's worth burned");
-        assertEq(cashBefore - _drawableCash(), payout, "USD3 paid exactly the payout");
-        assertEq(_auctionUsdc(), 0, "auction still holds no USDC");
-        assertEq(usd3.balanceOf(address(auction)), 1_000_000e6 - burned, "spread stays as USD3");
+        assertEq(usd3.totalSupply(), supplyBefore - 1_000_000e6, "all shares redeemed");
+        assertEq(cashBefore - _drawableCash(), nav, "USD3 paid the NAV");
+        assertEq(_auctionUsdc(), nav - payout, "spread stays as USDC");
+        assertEq(usd3.balanceOf(address(auction)), 0, "auction holds no USD3");
         assertTrue(auction.claimed(_leaf(a)));
-        (,, uint256 paid) = auction.rounds(round);
-        assertEq(paid, payout, "round tracks payouts");
+        (,, uint256 drawn) = auction.rounds(round);
+        assertEq(drawn, nav, "round counts the redeemed NAV");
         assertGe(strategy.convertToAssets(1e6), ppsBefore, "holders are not diluted");
 
-        assertEq(auction.sweepSpread(), 1_000_000e6 - burned);
-        assertEq(usd3.balanceOf(sealSafe), 1_000_000e6 - burned, "spread swept to the recipient");
-        assertEq(usd3.balanceOf(address(auction)), 0);
+        assertEq(auction.sweepSpread(), nav - payout);
+        assertEq(underlyingAsset.balanceOf(sealSafe), nav - payout, "spread swept to the recipient");
+        assertEq(_auctionUsdc(), 0);
     }
 
     function test_zeroDiscountWalletClaimPaysTheFullNav() public {
@@ -68,7 +68,9 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         uint256 nav = strategy.convertToAssets(1_000_000e6);
         assertEq(_claim(a), nav);
         assertEq(underlyingAsset.balanceOf(alice), nav);
-        assertLe(usd3.balanceOf(address(auction)), 1, "no spread beyond rounding");
+        assertEq(_auctionUsdc(), 0, "no spread");
+        (,, uint256 drawn) = auction.rounds(round);
+        assertEq(drawn, nav);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -81,7 +83,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _open();
 
         uint256 payout = auction.quote(COLLATERAL, 200);
-        uint256 burned = strategy.previewWithdraw(payout);
+        uint256 nav = strategy.previewRedeem(COLLATERAL);
         uint256 cashBefore = _drawableCash();
         uint256 lenderBefore = underlyingAsset.balanceOf(address(morpho));
 
@@ -91,12 +93,12 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         (,, uint128 collateral) = morpho.position(unwinder.marketId(), looper);
         assertEq(collateral, 0, "collateral withdrawn");
         assertEq(underlyingAsset.balanceOf(looper), payout, "looper ends with the full sale value");
-        assertEq(cashBefore - _drawableCash(), payout, "USD3 paid exactly the payout");
+        assertEq(cashBefore - _drawableCash(), nav, "USD3 paid the NAV");
         // Morpho holds the repaid debt and the flash loan came back in full.
         assertEq(underlyingAsset.balanceOf(address(morpho)), lenderBefore + DEBT, "flash loan repaid");
-        assertEq(_auctionUsdc(), 0, "auction holds no USDC");
+        assertEq(_auctionUsdc(), nav - payout, "only the spread stays here");
         assertEq(underlyingAsset.allowance(address(auction), address(morpho)), 0, "approval spent");
-        assertEq(usd3.balanceOf(address(auction)), COLLATERAL - burned, "spread stays as USD3");
+        assertEq(usd3.balanceOf(address(auction)), 0, "auction holds no USD3");
     }
 
     function test_looperPartialClaimStaysHealthy() public {
@@ -104,6 +106,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _allocate(bob, 1e6, 100, false);
         _open();
         uint256 payout = auction.quote(COLLATERAL / 2, 200);
+        uint256 nav = strategy.previewRedeem(COLLATERAL / 2);
 
         _claim(l);
 
@@ -111,7 +114,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         (,, uint128 collateral) = morpho.position(unwinder.marketId(), looper);
         assertEq(collateral, COLLATERAL / 2);
         assertGe(uint256(collateral) * 0.915e18 / 1e18, morpho.borrowAssets(params, looper), "still healthy");
-        assertEq(_auctionUsdc(), 0);
+        assertEq(_auctionUsdc(), nav - payout, "only the spread stays here");
     }
 
     function test_unauthorizedLooperReverts() public {
@@ -135,10 +138,10 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
     /// @dev Epoch 1 on V1: the round was funded with its budget (the NAV of every allocation), but a V1 loop claim had
     /// to hand the looper's payout to the unwinder before redeeming, so the auction needed NAV + payout at once. The
     /// 1,879,970 USD3 loop allocation needed ~$4.49M while ~$2.41M was left, and failed unless it claimed first. In V2
-    /// the auction holds nothing: the payout is flash-borrowed and repaid from USD3's cash. This book has the same
-    /// shape (one big loop plus wallets), the fence sits above USD3's cash as it did then, and every claim order clears
-    /// as long as the round's payouts fit USD3's drawable cash.
-    function _epoch1Book() internal returns (address bigLooper, uint256 total) {
+    /// the auction holds no funding: the payout is flash-borrowed and repaid from the redemption of USD3's cash. This
+    /// book has the same shape (one big loop plus wallets), the fence sits above USD3's cash as it did then, and every
+    /// claim order clears as long as the round's NAV fits USD3's drawable cash.
+    function _epoch1Book() internal returns (address bigLooper, uint256 payouts, uint256 nav) {
         bigLooper = makeAddr("v2-big-looper");
         uint256 bigLoop = 1_879_970e6;
         // ~74% LTV, as 0xf76b's position was.
@@ -150,7 +153,8 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _allocate(looper, COLLATERAL / 2, 100, true);
         _allocate(makeAddr("v2-vaultHolder"), 400_000e6, 50, false);
         for (uint256 i; i < book.length; ++i) {
-            total += auction.quote(book[i].shares, book[i].discountBps);
+            payouts += auction.quote(book[i].shares, book[i].discountBps);
+            nav += strategy.previewRedeem(book[i].shares);
         }
         _fenceAboveCash(2_450_000e6);
         _open();
@@ -178,22 +182,23 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
     }
 
     function _runEpoch1(uint256[] memory order) internal {
-        (address bigLooper, uint256 total) = _epoch1Book();
+        (address bigLooper, uint256 payouts, uint256 nav) = _epoch1Book();
         uint256 cashBefore = _drawableCash();
-        assertLe(total, cashBefore, "the round fits USD3's cash");
+        assertLe(nav, cashBefore, "the round fits USD3's cash");
 
         for (uint256 i; i < order.length; ++i) {
             _claim(order[i]);
-            assertEq(_auctionUsdc(), 0, "auction never holds USDC");
+            assertEq(usd3.balanceOf(address(auction)), 0, "auction never holds USD3");
             assertEq(strategy.availableWithdrawLimit(makeAddr("holder")), 0, "holders stay fenced out");
         }
 
         (,, uint128 collateral) = morpho.position(unwinder.marketId(), bigLooper);
         assertEq(collateral, 0, "big loop unwound");
         assertEq(morpho.borrowAssets(params, bigLooper), 0, "big loop's debt repaid");
-        (,, uint256 paid) = auction.rounds(round);
-        assertEq(paid, total, "round paid every allocation");
-        assertEq(cashBefore - _drawableCash(), total, "USD3 cash paid exactly the payouts");
+        (,, uint256 drawn) = auction.rounds(round);
+        assertApproxEqAbs(drawn, nav, book.length, "round counts the redeemed NAV");
+        assertApproxEqAbs(cashBefore - _drawableCash(), nav, book.length, "USD3 cash paid the NAV");
+        assertApproxEqAbs(_auctionUsdc(), nav - payouts, book.length, "only the spread stays here");
     }
 
     function _order(uint256 a, uint256 b, uint256 c, uint256 d, uint256 e) internal pure returns (uint256[] memory o) {
@@ -213,7 +218,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
 
         vm.prank(management);
         USD3(address(strategy)).setRingFenceBypass(address(auction), false);
-        vm.expectRevert("ERC4626: withdraw more than max");
+        vm.expectRevert("ERC4626: redeem more than max");
         _claim(a);
 
         vm.prank(management);
@@ -226,7 +231,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _allocate(bob, 1e6, 100, false);
         _open();
         assertGt(auction.quote(3 * HOLDING, 0), _drawableCash(), "allocation is above USD3's cash");
-        vm.expectRevert("ERC4626: withdraw more than max");
+        vm.expectRevert("ERC4626: redeem more than max");
         _claim(a);
         assertFalse(auction.claimed(_leaf(a)), "the claim stays open");
     }
@@ -235,23 +240,35 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
                                ROUND CAP
     //////////////////////////////////////////////////////////////*/
 
-    function test_roundCapBoundsPayouts() public {
+    function test_roundCapBoundsRedeemedNav() public {
         uint256 a = _allocate(alice, 1_000_000e6, 200, false);
         uint256 b = _allocate(bob, 1_000_000e6, 200, false);
         _open();
-        uint256 payout = auction.quote(1_000_000e6, 200);
+        uint256 nav = strategy.previewRedeem(1_000_000e6);
         vm.prank(admin);
-        auction.setRoundPayoutCap(payout + payout / 2);
+        auction.setRoundCap(nav + nav / 2);
 
         _claim(a);
         vm.expectRevert(IUSD3RedemptionAuctionV2.RoundCapExceeded.selector);
         _claim(b);
 
         vm.prank(admin);
-        auction.setRoundPayoutCap(2 * payout);
+        auction.setRoundCap(2 * nav);
         _claim(b);
-        (,, uint256 paid) = auction.rounds(round);
-        assertEq(paid, 2 * payout);
+        (,, uint256 drawn) = auction.rounds(round);
+        assertEq(drawn, 2 * nav);
+    }
+
+    /// @dev A cap equal to the round's payouts is too small: each claim also redeems its spread from USD3.
+    function test_roundCapCountsTheSpread() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        _open();
+        uint256 payout = auction.quote(1_000_000e6, 200);
+        vm.prank(admin);
+        auction.setRoundCap(payout);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.RoundCapExceeded.selector);
+        _claim(a);
     }
 
     function test_zeroCapStopsClaims() public {
@@ -259,7 +276,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         _allocate(bob, 1e6, 100, false);
         _open();
         vm.prank(admin);
-        auction.setRoundPayoutCap(0);
+        auction.setRoundCap(0);
         vm.expectRevert(IUSD3RedemptionAuctionV2.RoundCapExceeded.selector);
         _claim(a);
     }
@@ -357,7 +374,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         assertEq(auction.owner(), admin);
         assertEq(auction.rootPoster(), poster);
         assertEq(auction.spreadRecipient(), sealSafe);
-        assertEq(auction.roundPayoutCap(), ROUND_CAP);
+        assertEq(auction.roundCap(), ROUND_CAP);
         assertEq(auction.morpho(), address(morpho));
     }
 
@@ -388,7 +405,7 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
         auction.setSpreadRecipient(stranger);
         vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
-        auction.setRoundPayoutCap(type(uint256).max);
+        auction.setRoundCap(type(uint256).max);
         vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);
         auction.transferOwnership(stranger);
         vm.expectRevert(IUSD3RedemptionAuctionV2.NotOwner.selector);

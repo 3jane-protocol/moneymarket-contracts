@@ -19,9 +19,9 @@ import {IMorphoBlueFlashLoan} from "./interfaces/IMorphoBlueFlashLoan.sol";
 /// sequential storage slots. The owner is meant to be a 3Jane timelock, the root poster a multisig that can post rounds
 /// without a delay, and the proxy's admin the ProxyAdmin owned by the 7-day timelock.
 ///
-/// Between transactions this contract holds no USDC and no USD3 other than accrued spread: a wallet claim pulls the
-/// shares and burns the payout's worth in the same call, and a source claim's flash loan is repaid before `claim`
-/// returns. Because each claim is self-funded, a claim cannot spend another claim's funds.
+/// Between transactions this contract holds no USD3 and no USDC other than accrued spread: a wallet claim redeems the
+/// shares and pays the winner in the same call, and a source claim's flash loan is repaid before `claim` returns.
+/// Because each claim is self-funded, a claim cannot spend another claim's funds.
 contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     using SafeERC20 for IERC20;
 
@@ -30,7 +30,7 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     struct Round {
         bytes32 root;
         uint64 deadline;
-        uint192 paid;
+        uint192 drawn;
     }
 
     /// @custom:storage-location erc7201:3jane.storage.USD3RedemptionAuctionV2
@@ -38,7 +38,7 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
         address owner;
         address rootPoster;
         address spreadRecipient;
-        uint256 roundPayoutCap;
+        uint256 roundCap;
         mapping(address source => bool) isSource;
         mapping(uint64 round => Round) rounds;
         mapping(bytes32 leaf => bool) claimed;
@@ -69,7 +69,7 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function initialize(address owner_, address rootPoster_, address spreadRecipient_, uint256 roundPayoutCap_)
+    function initialize(address owner_, address rootPoster_, address spreadRecipient_, uint256 roundCap_)
         external
         initializer
     {
@@ -80,11 +80,11 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
         $.owner = owner_;
         $.rootPoster = rootPoster_;
         $.spreadRecipient = spreadRecipient_;
-        $.roundPayoutCap = roundPayoutCap_;
+        $.roundCap = roundCap_;
         emit OwnershipTransferred(address(0), owner_);
         emit RootPosterSet(rootPoster_);
         emit SpreadRecipientSet(spreadRecipient_);
-        emit RoundPayoutCapSet(roundPayoutCap_);
+        emit RoundCapSet(roundCap_);
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
@@ -110,51 +110,52 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
         if (!MerkleProof.verifyCalldata(proof, r.root, node)) revert InvalidProof();
         if ($.claimed[node]) revert AlreadyClaimed();
         $.claimed[node] = true;
-        // A full discount pays nothing, which neither USD3's withdraw nor Morpho Blue's flash loan accepts.
+        // A full discount pays nothing, which Morpho Blue's flash loan does not accept.
         if (discountBps >= BPS) revert InvalidDiscount();
         // Same predicate as USD3's: live NAV below recorded totalAssets is a loss `report()` has not recognised, and
         // pricing against the higher totalAssets would overpay.
         if (usd3.nav() + 2 < usd3.totalAssets()) revert PendingLoss();
 
         payout = quote(shares, discountBps);
-        uint256 paid = r.paid + payout;
-        if (paid > $.roundPayoutCap) revert RoundCapExceeded();
-        r.paid = uint192(paid);
-
-        uint256 sharesBefore = IERC20(address(usd3)).balanceOf(address(this));
+        uint256 usdcBefore = usdc.balanceOf(address(this));
         if (source == address(0)) {
             IERC20(address(usd3)).safeTransferFrom(msg.sender, address(this), shares);
-            usd3.withdraw(payout, msg.sender, address(this), 0);
+            usd3.redeem(shares, address(this), address(this), 0);
+            usdc.safeTransfer(msg.sender, payout);
         } else {
             if (!$.isSource[source]) revert UnknownSource();
             bytes memory data = abi.encode(source, msg.sender, shares);
             $.pendingFlashLoan = keccak256(data);
             IMorphoBlueFlashLoan(morpho).flashLoan(address(usdc), payout, data);
         }
-        // The shares the payout did not burn: the spread, at NAV.
-        uint256 spread = IERC20(address(usd3)).balanceOf(address(this)) - sharesBefore;
+        // What the redemption returned beyond the payout: the spread. The round's draw on USD3 is the whole
+        // redemption, payout plus spread.
+        uint256 spread = usdc.balanceOf(address(this)) - usdcBefore;
+        uint256 drawn = r.drawn + payout + spread;
+        if (drawn > $.roundCap) revert RoundCapExceeded();
+        r.drawn = uint192(drawn);
         emit Claimed(round, msg.sender, shares, discountBps, source, payout, spread);
     }
 
     /// @notice Morpho Blue's flash-loan callback for a source claim: hands the loaned payout to the source, which
-    /// delivers the holder's shares, then withdraws the payout from USD3 against them so Morpho Blue can pull it back.
+    /// delivers the holder's shares, then redeems them from USD3 so Morpho Blue can pull the payout back and the spread
+    /// stays here.
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
         AuctionStorage storage $ = _storage();
         if (msg.sender != morpho || keccak256(data) != $.pendingFlashLoan) revert UnexpectedCallback();
         delete $.pendingFlashLoan;
         (address source, address holder, uint256 shares) = abi.decode(data, (address, address, uint256));
         _deliver(source, holder, shares, assets);
-        usd3.withdraw(assets, address(this), address(this), 0);
+        usd3.redeem(shares, address(this), address(this), 0);
         usdc.forceApprove(morpho, assets);
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function sweepSpread() external returns (uint256 shares) {
-        IERC20 shareToken = IERC20(address(usd3));
-        shares = shareToken.balanceOf(address(this));
+    function sweepSpread() external returns (uint256 amount) {
+        amount = usdc.balanceOf(address(this));
         address recipient = _storage().spreadRecipient;
-        if (shares > 0) shareToken.safeTransfer(recipient, shares);
-        emit SpreadSwept(recipient, shares);
+        if (amount > 0) usdc.safeTransfer(recipient, amount);
+        emit SpreadSwept(recipient, amount);
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
@@ -178,9 +179,9 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function setRoundPayoutCap(uint256 cap) external onlyOwner {
-        _storage().roundPayoutCap = cap;
-        emit RoundPayoutCapSet(cap);
+    function setRoundCap(uint256 cap) external onlyOwner {
+        _storage().roundCap = cap;
+        emit RoundCapSet(cap);
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
@@ -232,14 +233,14 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function roundPayoutCap() external view returns (uint256) {
-        return _storage().roundPayoutCap;
+    function roundCap() external view returns (uint256) {
+        return _storage().roundCap;
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
-    function rounds(uint64 round) external view returns (bytes32 root, uint64 deadline, uint256 paid) {
+    function rounds(uint64 round) external view returns (bytes32 root, uint64 deadline, uint256 drawn) {
         Round storage r = _storage().rounds[round];
-        return (r.root, r.deadline, r.paid);
+        return (r.root, r.deadline, r.drawn);
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2

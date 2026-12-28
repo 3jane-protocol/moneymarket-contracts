@@ -110,7 +110,7 @@ contract USD3RedemptionAuctionV2ForkTest is MainnetForkBase {
 
         uint256 total;
         for (uint256 i; i < holders.length; ++i) {
-            total += auction.quote(shares[i], discounts[i]);
+            total += vault.previewRedeem(shares[i]);
         }
         _ensureDrawableCash(total);
         _fenceAboveCash();
@@ -127,7 +127,7 @@ contract USD3RedemptionAuctionV2ForkTest is MainnetForkBase {
             vm.prank(holders[i]);
             uint256 payout = auction.claim(ROUND, shares[i], discounts[i], sources[i], _proof(i));
             assertEq(payout, auction.quote(shares[i], discounts[i]));
-            assertEq(IERC20(USDC).balanceOf(address(auction)), 0, "auction never holds USDC");
+            assertEq(usd3.balanceOf(address(auction)), 0, "auction never holds USD3");
             assertEq(vault.availableWithdrawLimit(address(1)), 0, "holders stay fenced out");
             // Claims land in separate blocks: several USD3 withdrawals in one block can trip its pending-loss
             // predicate through rounding until interest accrues.
@@ -139,12 +139,12 @@ contract USD3RedemptionAuctionV2ForkTest is MainnetForkBase {
             IMorphoBlueLooper(MORPHO_BLUE).position(unwinder.marketId(), bigLooper);
         assertEq(borrowShares, 0, "big loop's debt repaid");
         assertEq(collateral, 0, "big loop unwound");
-        assertApproxEqRel(cashBefore - _drawableCash(), total, 1e14, "USD3 cash paid the payouts");
+        assertApproxEqRel(cashBefore - _drawableCash(), total, 1e14, "USD3 cash paid the NAV");
         assertGe(IERC20(USDC).balanceOf(MORPHO_BLUE), morphoBefore, "flash loans repaid");
-        uint256 spread = usd3.balanceOf(address(auction));
-        assertGt(spread, 0, "spread accrued as USD3");
+        uint256 spread = IERC20(USDC).balanceOf(address(auction));
+        assertGt(spread, 0, "spread accrued as USDC");
         auction.sweepSpread();
-        assertEq(usd3.balanceOf(spreadRecipient), spread);
+        assertEq(IERC20(USDC).balanceOf(spreadRecipient), spread);
     }
 
     /*//////////////////////////////////////////////////////////////
