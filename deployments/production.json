@@ -14,6 +14,8 @@
       "EmergencyController": "0x84B31B84917485E221305EDf590B8E3660d2E051",
       "USD3RedemptionAuction": "0xc0a85920209F764e3C04d1db00B05313b9b8591e",
       "USD3MorphoUnwinder": "0xc90d9527Ea1FB189838f3aF3E5F70A6baB7BEDDc",
+      "USD3RedemptionAuctionV2": "0xc25d55A04Fcc39Cc2Fd7b39c4015697b27e4ded9",
+      "USD3MorphoUnwinderV2": "0x48f4e5E4C07174ac464364b3f61F37Fe32D5bfa4",
       "USD3Buyback": "0xC755C71266307463f39d20a543EC102AF50Af36a"
     },
     "lcc": {

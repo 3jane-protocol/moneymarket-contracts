@@ -24,8 +24,9 @@ contract VerifyRingFenceBypass is Script, RingFenceBypassUpgradeBase {
         require(_upgraded(), "USD3 implementation slot does not match");
         IRingFenceBypassUSD3 usd3 = IRingFenceBypassUSD3(USD3_PROXY);
         require(usd3.ringFenceBypass(AUCTION_PROXY), "auction not listed");
+        require(usd3.ringFenceBypass(AUCTION_V2_PROXY), "auction v2 not listed");
         require(usd3.ringFenceBypass(BUYBACK_PROXY), "buyback not listed");
         console2.log("PASS: USD3 runs", _usd3Impl());
-        console2.log("PASS: auction and buyback are on the ring-fence bypass list");
+        console2.log("PASS: V1 auction, V2 auction and buyback are on the ring-fence bypass list");
     }
 }
