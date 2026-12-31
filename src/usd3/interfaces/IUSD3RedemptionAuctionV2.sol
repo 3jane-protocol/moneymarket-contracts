@@ -24,6 +24,7 @@ import {IMorphoBlueFlashLoanCallback} from "./IMorphoBlueFlashLoan.sol";
 /// proxy's admin can replace its logic.
 interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     event RoundOpened(uint64 indexed round, bytes32 root, uint64 deadline);
+    event RoundClosed(uint64 indexed round);
     event SourceSet(address indexed source, bool allowed);
     event RootPosterSet(address indexed rootPoster);
     event SpreadRecipientSet(address indexed recipient);
@@ -45,6 +46,7 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     error ZeroAddress();
     error NotOwner();
     error NotRootPoster();
+    error NotAuthorized();
     error UnknownSource();
     error ShortDelivery();
     error InvalidRound();
@@ -62,10 +64,16 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     /// proxy.
     function initialize(address owner_, address rootPoster_, address spreadRecipient_, uint256 roundCap_) external;
 
-    /// @notice Opens `round` with its allocation `root`, claimable until `deadline` inclusive. Root poster only; a
-    /// round opens once. A root cannot take principal: every claim burns the claimer's USD3 and pays at most its NAV.
-    /// It can direct up to `roundCap` of USD3's cash to its allocations.
+    /// @notice Opens `round` with its allocation `root`, claimable until `deadline` inclusive (`deadline` must be
+    /// nonzero and not in the past). Root poster only; a round opens once. A root cannot take principal: every claim
+    /// burns the claimer's USD3 and pays at most its NAV. It can direct up to `roundCap` of USD3's cash to its
+    /// allocations.
     function openRound(uint64 round, bytes32 root, uint64 deadline) external;
+
+    /// @notice Closes an open `round` immediately by zeroing its deadline, preventing further claims while preserving
+    /// its root (so the id cannot be reopened) and `drawn` total. Callable by the root poster or the owner without a
+    /// delay.
+    function closeRound(uint64 round) external;
 
     /// @notice Sells `shares` of the caller's `allocation` in `round`. Callable repeatedly until the allocation is used
     /// up; each claim takes at least `MIN_CLAIM_SHARES` unless it takes the rest. From the wallet
@@ -74,8 +82,10 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
     /// on Morpho Blue); the payout goes to the source, which frees the shares, delivers them here and pays the caller
     /// the rest. Reverts `InvalidDiscount` above `MAX_DISCOUNT_BPS`.
     /// @dev Reverts if the NAV the round has redeemed would exceed `roundCap`, while USD3 has a loss `report()` has not
-    /// recognised (`nav() + 2 < totalAssets()`), and when USD3's withdraw limit for this contract is below the NAV of
-    /// `shares` (drawable cash, less the ring fence unless this contract is bypassed, less the redemption floors).
+    /// recognised (`nav() + 2 < totalAssets()`), when USD3's withdraw limit for this contract is below the NAV of
+    /// `shares` (drawable cash, capped by Aave USDC pool liquidity and reducible by facility borrows during an open
+    /// round, less the ring fence unless this contract is bypassed, less the redemption floors), or on a source claim
+    /// when canonical Morpho Blue holds less than `payout` in idle USDC.
     /// @return payout USDC paid for the shares: their NAV less `discountBps`.
     function claim(
         uint64 round,
@@ -114,6 +124,9 @@ interface IUSD3RedemptionAuctionV2 is IMorphoBlueFlashLoanCallback {
 
     /// @notice The OpenZeppelin StandardMerkleTree leaf for an allocation, bound to this chain and this auction, types
     /// `(uint256,address,uint64,address,uint256,uint16)`: `(chainid, auction, round, holder, allocation, discountBps)`.
+    /// @dev `source` is omitted from the leaf, so entries sharing `(round, holder, allocation, discountBps)` hash to
+    /// the same leaf and share one `claimedShares` counter. Merge all entries per `(holder, discountBps)` into a single
+    /// leaf before building the Merkle tree.
     function leaf(uint64 round, address holder, uint256 allocation, uint16 discountBps) external view returns (bytes32);
 
     function owner() external view returns (address);

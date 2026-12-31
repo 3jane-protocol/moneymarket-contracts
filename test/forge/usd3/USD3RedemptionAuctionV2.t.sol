@@ -8,6 +8,8 @@ import {USD3RedemptionAuctionV2} from "../../../src/usd3/USD3RedemptionAuctionV2
 import {IUSD3RedemptionAuctionV2} from "../../../src/usd3/interfaces/IUSD3RedemptionAuctionV2.sol";
 import {Initializable} from "../../../lib/openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {IERC20} from "../../../lib/openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {MarketParams} from "../../../src/interfaces/IMorpho.sol";
+import {ErrorsLib} from "../../../src/libraries/ErrorsLib.sol";
 
 /// @dev A contract holder with a loop that claims from inside its own Morpho Blue flash loan, or claims twice in one
 /// transaction.
@@ -558,13 +560,21 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         assertLe(_drawableCash(), 1, "cash drained");
     }
 
-    /// @dev V1's repayment reverted while MorphoCredit was frozen or paused; V2 only redeems, so claims still clear.
+    /// @dev V1's repayment reverted while MorphoCredit was frozen (`_beforeRepay`); V2 only redeems, so claims still
+    /// clear while the credit market is frozen or the protocol is paused.
     function test_claimsWorkWhileCreditMarketFrozenOrProtocolPaused() public {
         uint256 a = _allocate(alice, 500_000e6, 100, false);
         uint256 l = _allocate(looper, COLLATERAL, 100, true);
         _open();
         testProtocolConfig.setConfig(keccak256("IS_PAUSED"), 1);
-        vm.warp(block.timestamp + 20 hours);
+        testProtocolConfig.setConfig(keccak256("CYCLE_DURATION"), 0);
+
+        deal(address(waUSDC), address(this), 1e6);
+        waUSDC.approve(address(helper), 1e6);
+        MarketParams memory mp = strategy.marketParams();
+        vm.expectRevert(ErrorsLib.MarketFrozen.selector);
+        helper.repay(mp, 1e6, 0, origination, "");
+
         _claim(a);
         _claim(l);
     }
@@ -682,6 +692,101 @@ contract USD3RedemptionAuctionV2Test is RedemptionAuctionV2Fixture {
         auction.openRound(round, root, uint64(block.timestamp + 1 days));
         vm.expectRevert(IUSD3RedemptionAuctionV2.RoundAlreadyOpened.selector);
         auction.openRound(round, root, uint64(block.timestamp + 2 days));
+        vm.stopPrank();
+    }
+
+    function test_openRoundRejectsZeroDeadline() public {
+        _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+        bytes32 root = _root();
+        vm.warp(0);
+        vm.prank(poster);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidRound.selector);
+        auction.openRound(round, root, 0);
+    }
+
+    function test_closeRoundByRootPosterStopsClaimsImmediately() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        uint256 l = _allocate(looper, COLLATERAL, 200, true);
+        bytes32 root1 = _root();
+        _open();
+
+        // Partial claim before closing records drawn NAV.
+        _claimPart(a, address(0), 200_000e6);
+        (,, uint256 drawnBefore) = auction.rounds(round);
+        assertGt(drawnBefore, 0);
+
+        // Open a second round to verify closing round 1 leaves other rounds open.
+        uint64 round2 = round + 1;
+        bytes32 leaf2 = auction.leaf(round2, bob, 500_000e6, 100);
+        vm.prank(poster);
+        auction.openRound(round2, leaf2, uint64(block.timestamp + 1 days));
+
+        vm.expectEmit(true, false, false, false, address(auction));
+        emit IUSD3RedemptionAuctionV2.RoundClosed(round);
+        vm.prank(poster);
+        auction.closeRound(round);
+
+        (bytes32 rootAfter, uint64 deadlineAfter, uint256 drawnAfter) = auction.rounds(round);
+        assertEq(rootAfter, root1, "root preserved");
+        assertEq(deadlineAfter, 0, "deadline zeroed");
+        assertEq(drawnAfter, drawnBefore, "drawn preserved");
+
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        _claimPart(a, address(0), 200_000e6);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        _claim(l);
+
+        // Cannot reopen or close a closed round again.
+        vm.startPrank(poster);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.RoundAlreadyOpened.selector);
+        auction.openRound(round, root1, uint64(block.timestamp + 1 days));
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        auction.closeRound(round);
+        vm.stopPrank();
+
+        // Round 2 remains claimable.
+        vm.prank(bob);
+        auction.claim(round2, 500_000e6, 100, address(0), 500_000e6, new bytes32[](0));
+        assertEq(auction.claimedShares(leaf2), 500_000e6);
+    }
+
+    function test_closeRoundByOwnerAndAuthGuards() public {
+        uint256 a = _allocate(alice, 1_000_000e6, 200, false);
+        _allocate(bob, 1e6, 100, false);
+
+        // Unopened round cannot be closed.
+        vm.prank(poster);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.InvalidRound.selector);
+        auction.closeRound(round);
+
+        _open();
+
+        // Unauthorized caller cannot close.
+        vm.prank(alice);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.NotAuthorized.selector);
+        auction.closeRound(round);
+
+        // Owner can close immediately even after rootPoster is cleared.
+        vm.startPrank(admin);
+        auction.setRootPoster(address(0));
+        vm.expectEmit(true, false, false, false, address(auction));
+        emit IUSD3RedemptionAuctionV2.RoundClosed(round);
+        auction.closeRound(round);
+        vm.stopPrank();
+
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        _claim(a);
+
+        // Naturally expired round cannot be closed.
+        uint64 round2 = round + 1;
+        vm.prank(admin);
+        auction.setRootPoster(poster);
+        vm.startPrank(poster);
+        auction.openRound(round2, auction.leaf(round2, bob, 1e6, 100), uint64(block.timestamp + 1 days));
+        vm.warp(block.timestamp + 1 days + 1);
+        vm.expectRevert(IUSD3RedemptionAuctionV2.ClaimPeriodOver.selector);
+        auction.closeRound(round2);
         vm.stopPrank();
     }
 
