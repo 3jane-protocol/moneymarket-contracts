@@ -114,7 +114,11 @@ contract GenerateSafeBundles is Script, RingFenceBypassUpgradeBase {
         _asSafe(TIMELOCK_24H, executeListing);
 
         IRingFenceBypassUSD3 usd3 = IRingFenceBypassUSD3(USD3_PROXY);
-        require(usd3.ringFenceBypass(AUCTION_PROXY) && usd3.ringFenceBypass(BUYBACK_PROXY), "SIM FAILED: not listed");
+        require(
+            usd3.ringFenceBypass(AUCTION_PROXY) && usd3.ringFenceBypass(AUCTION_V2_PROXY)
+                && usd3.ringFenceBypass(BUYBACK_PROXY),
+            "SIM FAILED: not listed"
+        );
     }
 
     function _asSafe(address to, bytes memory data) private {

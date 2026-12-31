@@ -20,7 +20,7 @@ interface IOwned {
 }
 
 /// @notice Shared constants, checks and timelock operations for the USD3 ring-fence bypass upgrade: the USD3
-/// implementation that adds `ringFenceBypass` (7d timelock) and the listing of the redemption auction and the
+/// implementation that adds `ringFenceBypass` (7d timelock) and the listing of the V1/V2 redemption auctions and the
 /// buyback on it (24h timelock). The Main Safe proposes both.
 abstract contract RingFenceBypassUpgradeBase is TimelockHelper {
     address internal constant USD3_PROXY = 0x056B269Eb1f75477a8666ae8C7fE01b64dD55eCc;
@@ -29,8 +29,10 @@ abstract contract RingFenceBypassUpgradeBase is TimelockHelper {
     address internal constant UPGRADE_TIMELOCK_7D = 0x3D3C41419Ab401cd25055E8f9421D7D96d887885;
     address internal constant TIMELOCK_24H = 0x1dCcD4628d48a50C1A7adEA3848bcC869f08f8C2;
 
-    /// @dev USD3RedemptionAuction proxy deployed by `script/deploy/usd3/RedeployUSD3RedemptionAuction.s.sol`.
+    /// @dev USD3RedemptionAuction (V1) proxy deployed by `script/deploy/usd3/RedeployUSD3RedemptionAuction.s.sol`.
     address internal constant AUCTION_PROXY = 0xc0a85920209F764e3C04d1db00B05313b9b8591e;
+    /// @dev USD3RedemptionAuctionV2 proxy deployed by `script/deploy/usd3/DeployUSD3RedemptionAuctionV2.s.sol`.
+    address internal constant AUCTION_V2_PROXY = 0xc25d55A04Fcc39Cc2Fd7b39c4015697b27e4ded9;
     /// @dev USD3Buyback proxy deployed by `script/deploy/usd3/DeployUSD3Buyback.s.sol`.
     address internal constant BUYBACK_PROXY = 0xC755C71266307463f39d20a543EC102AF50Af36a;
 
@@ -70,8 +72,12 @@ abstract contract RingFenceBypassUpgradeBase is TimelockHelper {
         require(IRingFenceBypassUSD3(USD3_PROXY).management() == TIMELOCK_24H, "USD3 management is not 24h timelock");
         require(getMinDelay(TIMELOCK_24H) == ONE_DAY_DELAY, "24h timelock delay mismatch");
         _requireSafeProposer(TIMELOCK_24H);
-        require(AUCTION_PROXY.code.length > 0 && BUYBACK_PROXY.code.length > 0, "listed proxy has no code");
+        require(
+            AUCTION_PROXY.code.length > 0 && AUCTION_V2_PROXY.code.length > 0 && BUYBACK_PROXY.code.length > 0,
+            "listed proxy has no code"
+        );
         require(IOwned(AUCTION_PROXY).owner() == TIMELOCK_24H, "auction owner is not 24h timelock");
+        require(IOwned(AUCTION_V2_PROXY).owner() == TIMELOCK_24H, "auction v2 owner is not 24h timelock");
         require(IOwned(BUYBACK_PROXY).owner() == TIMELOCK_24H, "buyback owner is not 24h timelock");
     }
 
@@ -114,13 +120,15 @@ abstract contract RingFenceBypassUpgradeBase is TimelockHelper {
             bytes32 predecessor
         )
     {
-        targets = new address[](2);
-        values = new uint256[](2);
-        datas = new bytes[](2);
+        targets = new address[](3);
+        values = new uint256[](3);
+        datas = new bytes[](3);
         targets[0] = USD3_PROXY;
         targets[1] = USD3_PROXY;
+        targets[2] = USD3_PROXY;
         datas[0] = abi.encodeCall(IRingFenceBypassUSD3.setRingFenceBypass, (AUCTION_PROXY, true));
-        datas[1] = abi.encodeCall(IRingFenceBypassUSD3.setRingFenceBypass, (BUYBACK_PROXY, true));
+        datas[1] = abi.encodeCall(IRingFenceBypassUSD3.setRingFenceBypass, (AUCTION_V2_PROXY, true));
+        datas[2] = abi.encodeCall(IRingFenceBypassUSD3.setRingFenceBypass, (BUYBACK_PROXY, true));
         salt = generateSalt("USD3 ring-fence bypass listing");
     }
 
