@@ -8,10 +8,12 @@ import {IUSD3} from "../../../../src/usd3/interfaces/IUSD3.sol";
 import {MathLib} from "../../../../src/libraries/MathLib.sol";
 import {SharesMathLib} from "../../../../src/libraries/SharesMathLib.sol";
 import {IMorphoBlueMarket} from "../../../../src/usd3/interfaces/IMorphoBlueMarket.sol";
+import {IMorphoBlueFlashLoanCallback} from "../../../../src/usd3/interfaces/IMorphoBlueFlashLoan.sol";
 
 /// @title MockMorphoBlue
 /// @notice The parts of canonical Morpho Blue the USD3 redemption auction touches: share accounting with Blue's virtual
-/// shares, authorization, and Blue's health check on borrow and collateral withdrawal. No interest accrues. The fork
+/// shares, authorization, Blue's health check on borrow and collateral withdrawal, and Blue's fee-free flash loan. No
+/// interest accrues. The fork
 /// test runs the same flows against the deployed singleton.
 contract MockMorphoBlue {
     using SafeERC20 for IERC20;
@@ -42,6 +44,16 @@ contract MockMorphoBlue {
     error Unauthorized();
     error Unhealthy();
     error InsufficientLiquidity();
+
+    error ZeroAssets();
+
+    /// @dev Blue's flash loan: send, call back the caller, pull back.
+    function flashLoan(address token, uint256 assets, bytes calldata data) external {
+        if (assets == 0) revert ZeroAssets();
+        IERC20(token).safeTransfer(msg.sender, assets);
+        IMorphoBlueFlashLoanCallback(msg.sender).onMorphoFlashLoan(assets, data);
+        IERC20(token).safeTransferFrom(msg.sender, address(this), assets);
+    }
 
     function setAuthorization(address authorized, bool newIsAuthorized) external {
         isAuthorized[msg.sender][authorized] = newIsAuthorized;
