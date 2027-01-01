@@ -98,12 +98,23 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     /// @inheritdoc IUSD3RedemptionAuctionV2
     function openRound(uint64 round, bytes32 root, uint64 deadline) external {
         if (msg.sender != _storage().rootPoster) revert NotRootPoster();
-        if (root == bytes32(0) || deadline < block.timestamp) revert InvalidRound();
+        if (root == bytes32(0) || deadline == 0 || deadline < block.timestamp) revert InvalidRound();
         Round storage r = _storage().rounds[round];
         if (r.root != bytes32(0)) revert RoundAlreadyOpened();
         r.root = root;
         r.deadline = deadline;
         emit RoundOpened(round, root, deadline);
+    }
+
+    /// @inheritdoc IUSD3RedemptionAuctionV2
+    function closeRound(uint64 round) external {
+        AuctionStorage storage $ = _storage();
+        if (msg.sender != $.rootPoster && msg.sender != $.owner) revert NotAuthorized();
+        Round storage r = $.rounds[round];
+        if (r.root == bytes32(0)) revert InvalidRound();
+        if (r.deadline == 0 || block.timestamp > r.deadline) revert ClaimPeriodOver();
+        r.deadline = 0;
+        emit RoundClosed(round);
     }
 
     /// @inheritdoc IUSD3RedemptionAuctionV2
@@ -248,7 +259,7 @@ contract USD3RedemptionAuctionV2 is IUSD3RedemptionAuctionV2, Initializable {
     {
         AuctionStorage storage $ = _storage();
         r = $.rounds[round];
-        if (block.timestamp > r.deadline) revert ClaimPeriodOver();
+        if (r.deadline == 0 || block.timestamp > r.deadline) revert ClaimPeriodOver();
         bytes32 node = leaf(round, msg.sender, allocation, discountBps);
         if (!MerkleProof.verifyCalldata(proof, r.root, node)) revert InvalidProof();
         uint256 claimed_ = $.claimedShares[node] + shares;
